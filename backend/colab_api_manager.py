@@ -635,7 +635,7 @@ def _build_headless_bootstrap_code(
     }
     cfg_json = json.dumps(cfg, ensure_ascii=False)
     return f"""
-import importlib, json, os, subprocess, sys, time, traceback
+import importlib, importlib.metadata, json, os, shutil, subprocess, sys, time, traceback
 from pathlib import Path
 
 CFG = json.loads({cfg_json!r})
@@ -650,27 +650,52 @@ sys.stderr = log_f
 def say(msg):
     print(f"[PrismBoot {{time.strftime('%H:%M:%S')}}] {{msg}}", flush=True)
 
+def _ver_tuple(pkg):
+    try:
+        v = importlib.metadata.version(pkg)
+        parts = []
+        for tok in v.split(".")[:3]:
+            digits = "".join(ch for ch in tok if ch.isdigit())
+            parts.append(int(digits) if digits else 0)
+        return tuple(parts)
+    except Exception:
+        return (0, 0, 0)
+
+def _fast_install(pkgs):
+    if not pkgs:
+        return
+    uv_bin = shutil.which("uv")
+    if uv_bin:
+        cmd = [uv_bin, "pip", "install", "--system", "--quiet", *pkgs]
+    else:
+        cmd = [sys.executable, "-m", "pip", "install", "-q", *pkgs]
+    subprocess.check_call(cmd)
+
 try:
     os.environ["PRISM_HEADLESS_MODE"] = "1"
     os.environ["PRISM_COLAB_RUNTIME_NAME"] = CFG["runtime_name"]
     os.environ["PRISM_CONTROL_PLANE_URL"] = CFG["control_plane_url"]
     os.environ["PRISM_WORKER_TOKEN"] = CFG["worker_token"]
+    os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
     os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 
-    say("开始配置无头 GPU 推理环境...")
-    base_pkgs = [
-        "huggingface_hub>=1.0",
-        "hf_transfer",
-        "transformers>=5.17",
-        "accelerate>=1.1.0",
-        "safetensors>=0.8.0",
-        "bitsandbytes>=0.45.0",
-        "pillow",
-        "psutil",
-        "requests",
-    ]
-    say("安装/核对基础依赖 (bitsandbytes / transformers / hf_transfer)...")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--upgrade", *base_pkgs])
+    say("开始配置极速无头 GPU 推理环境 (uv + hf_xet)...")
+    needed = []
+    if _ver_tuple("huggingface_hub") < (1, 0, 0):
+        needed.append("huggingface_hub>=1.0")
+    if _ver_tuple("hf_xet") == (0, 0, 0):
+        needed.append("hf_xet")
+    if _ver_tuple("transformers") < (5, 17, 0):
+        needed.append("transformers>=5.17")
+    if _ver_tuple("accelerate") < (1, 1, 0):
+        needed.append("accelerate>=1.1.0")
+    if _ver_tuple("safetensors") < (0, 8, 0):
+        needed.append("safetensors>=0.8.0")
+    if _ver_tuple("bitsandbytes") < (0, 45, 0):
+        needed.append("bitsandbytes>=0.45.0")
+    for p in ("pillow", "psutil", "requests"):
+        if _ver_tuple(p) == (0, 0, 0):
+            needed.append(p)
 
     need_diff = False
     try:
@@ -679,13 +704,14 @@ try:
             need_diff = True
     except Exception:
         need_diff = True
-
     if need_diff:
-        say("正在安装最新版 diffusers (支持 QwenImage21Pipeline)...")
-        subprocess.check_call([
-            sys.executable, "-m", "pip", "install", "-q", "--upgrade",
-            "git+https://github.com/huggingface/diffusers.git",
-        ])
+        needed.append("git+https://github.com/huggingface/diffusers.git")
+
+    if needed:
+        say(f"正在通过极速安装器补齐 {{len(needed)}} 项增量依赖 (含 hf_xet / bitsandbytes / diffusers)...")
+        _fast_install(needed)
+    else:
+        say("基础推理依赖已全部就绪，跳过安装！")
 
     import requests
     worker_file = WORKER_DIR / "colab_worker.py"

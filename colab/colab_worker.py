@@ -40,6 +40,9 @@ KNOWN_MODELS: dict[str, dict[str, Any]] = {
     "qwen-image-2.1-uncensored": {
         "pipeline_kind": "qwen_image_21_uncensored",
         "repo_id": "Qwen/Qwen-Image-2.1",
+        "headless_full_repo_id": "hletrd/Qwen-Image-2.1-Uncensored",
+        "headless_dir_name": "Qwen-Image-2.1-Uncensored-Full",
+        "est_headless_gb": 30.8,
         "extra_repo_id": "hletrd/Qwen-Image-2.1-Uncensored",
         "local_dir_name": "Qwen-Image-2.1",
         "extra_dir_name": "Qwen-Image-2.1-Uncensored-TE",
@@ -48,6 +51,7 @@ KNOWN_MODELS: dict[str, dict[str, Any]] = {
     "qwen-image-2.1-official": {
         "pipeline_kind": "qwen_image_21_official",
         "repo_id": "Qwen/Qwen-Image-2.1",
+        "est_headless_gb": 30.9,
         "extra_repo_id": None,
         "local_dir_name": "Qwen-Image-2.1",
         "extra_dir_name": None,
@@ -55,6 +59,7 @@ KNOWN_MODELS: dict[str, dict[str, Any]] = {
     "flux-1-schnell": {
         "pipeline_kind": "flux_schnell",
         "repo_id": "black-forest-labs/FLUX.1-schnell",
+        "est_headless_gb": 23.8,
         "extra_repo_id": None,
         "local_dir_name": "FLUX.1-schnell",
         "extra_dir_name": None,
@@ -62,6 +67,7 @@ KNOWN_MODELS: dict[str, dict[str, Any]] = {
     "wan2.1-t2v-1.3b": {
         "pipeline_kind": "wan_t2v",
         "repo_id": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+        "est_headless_gb": 6.8,
         "extra_repo_id": None,
         "local_dir_name": "Wan2.1-T2V-1.3B-Diffusers",
         "extra_dir_name": None,
@@ -69,6 +75,7 @@ KNOWN_MODELS: dict[str, dict[str, Any]] = {
     "ltx-video": {
         "pipeline_kind": "ltx_video",
         "repo_id": "Lightricks/LTX-Video",
+        "est_headless_gb": 11.5,
         "extra_repo_id": None,
         "local_dir_name": "LTX-Video",
         "extra_dir_name": None,
@@ -76,6 +83,7 @@ KNOWN_MODELS: dict[str, dict[str, Any]] = {
     "wan2.1-i2v-14b-480p": {
         "pipeline_kind": "wan_i2v",
         "repo_id": "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers",
+        "est_headless_gb": 34.0,
         "extra_repo_id": None,
         "local_dir_name": "Wan2.1-I2V-14B-480P-Diffusers",
         "extra_dir_name": None,
@@ -109,6 +117,7 @@ def setup_drive_env() -> None:
         os.environ["HF_HOME"] = str(hf_local)
         os.environ["HF_HUB_CACHE"] = str(hf_local / "hub")
         os.environ["HUGGINGFACE_HUB_CACHE"] = str(hf_local / "hub")
+        os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
         os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
@@ -194,6 +203,10 @@ def scan_installed_models() -> list[str]:
     ready: list[str] = []
     roots = [WEIGHTS_ROOT, LOCAL_SSD_ROOT] if is_drive_mounted() else [LOCAL_SSD_ROOT]
     for mid, spec in KNOWN_MODELS.items():
+        hdir = spec.get("headless_dir_name")
+        if hdir and any((r / hdir).exists() and any((r / hdir).iterdir()) for r in roots):
+            ready.append(mid)
+            continue
         base_ok = any((r / spec["local_dir_name"]).exists() and any((r / spec["local_dir_name"]).iterdir()) for r in roots)
         if not base_ok:
             continue
@@ -307,10 +320,34 @@ def _download_drive_folder_parallel(
     return True
 
 
-def maybe_stage_to_local_ssd(src: Path, dest_name: str, report_fn=None) -> Path:
-    """Copy Drive weights to Colab local NVMe SSD when space allows for faster loading."""
+def maybe_stage_to_local_ssd(
+    src: Path,
+    dest_name: str,
+    report_fn=None,
+    skip_subdirs: set[str] | None = None,
+) -> Path:
+    """Copy Drive weights to Colab local NVMe SSD when space allows, optionally skipping unused subfolders (e.g. official text_encoder)."""
     dest = LOCAL_SSD_ROOT / dest_name
-    need = dir_size_bytes(src)
+    skip = set(skip_subdirs or set())
+
+    def _effective_size(root_dir: Path) -> int:
+        total = 0
+        if not root_dir.exists():
+            return 0
+        for r, dirs, files in os.walk(root_dir):
+            rel = Path(r).relative_to(root_dir)
+            if rel == Path("."):
+                dirs[:] = [d for d in dirs if d != ".cache" and d not in skip]
+            else:
+                dirs[:] = [d for d in dirs if d != ".cache"]
+            for fn in files:
+                try:
+                    total += (Path(r) / fn).stat().st_size
+                except OSError:
+                    pass
+        return total
+
+    need = _effective_size(src)
     if need <= 0:
         raise RuntimeError(f"模型目录为空：{src}")
     free = shutil.disk_usage("/content").free if Path("/content").exists() else 0
@@ -320,7 +357,7 @@ def maybe_stage_to_local_ssd(src: Path, dest_name: str, report_fn=None) -> Path:
         return src
 
     if dest.exists():
-        existing = dir_size_bytes(dest)
+        existing = _effective_size(dest)
         if existing >= int(need * 0.98):
             return dest
         shutil.rmtree(dest, ignore_errors=True)
@@ -329,10 +366,14 @@ def maybe_stage_to_local_ssd(src: Path, dest_name: str, report_fn=None) -> Path:
     if report_fn:
         report_fn(f"正在将权重缓存至 Colab 本地高速盘 ({need / (1024**3):.1f} GB)...")
 
+    src_resolved = src.resolve()
+
     def _ignore(directory: str, names: list[str]) -> list[str]:
-        if Path(directory).name == ".cache" or ".cache" in Path(directory).parts:
-            return names
-        return [n for n in names if n == ".cache"]
+        p = Path(directory).resolve()
+        ignored = [n for n in names if n == ".cache"]
+        if p == src_resolved and skip:
+            ignored.extend([n for n in names if n in skip])
+        return ignored
 
     shutil.copytree(src, dest, ignore=_ignore, dirs_exist_ok=False)
     return dest
@@ -445,47 +486,106 @@ class PrismColabWorker:
             pass
         return None
 
+    def _hf_download_with_progress(
+        self,
+        repo_id: str,
+        local_dest: Path,
+        *,
+        allow_patterns: list[str] | None = None,
+        ignore_patterns: list[str] | None = None,
+        est_gb: float = 0.0,
+        report_fn=None,
+    ) -> None:
+        from huggingface_hub import snapshot_download
+
+        os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+        os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+        local_dest.mkdir(parents=True, exist_ok=True)
+
+        stop_evt = threading.Event()
+        start_ts = time.time()
+        start_bytes = dir_size_bytes(local_dest)
+
+        def _monitor() -> None:
+            while not stop_evt.wait(2.5):
+                if not report_fn:
+                    continue
+                cur = dir_size_bytes(local_dest)
+                elapsed = max(1.0, time.time() - start_ts)
+                speed_mbs = max(0.0, (cur - start_bytes) / (1024**2) / elapsed)
+                gb = cur / (1024**3)
+                if est_gb > 0:
+                    report_fn(f"正在通过 Xet 极速通道拉取 {repo_id.split('/')[-1]}：{gb:.1f} / {est_gb:.1f} GB ({speed_mbs:.0f} MB/s)")
+                else:
+                    report_fn(f"正在通过 Xet 极速通道拉取 {repo_id.split('/')[-1]}：{gb:.1f} GB ({speed_mbs:.0f} MB/s)")
+
+        mon_t = threading.Thread(target=_monitor, daemon=True)
+        mon_t.start()
+        try:
+            dl_kwargs: dict[str, Any] = {
+                "repo_id": repo_id,
+                "local_dir": str(local_dest),
+                "max_workers": 16,
+            }
+            if allow_patterns:
+                dl_kwargs["allow_patterns"] = allow_patterns
+            if ignore_patterns:
+                dl_kwargs["ignore_patterns"] = ignore_patterns
+            snapshot_download(**dl_kwargs)
+        finally:
+            stop_evt.set()
+            mon_t.join(timeout=1.0)
+
     def _ensure_weight_dir(
         self,
         local_dir_name: str,
         repo_id: str,
         allow_patterns: list[str] | None = None,
+        ignore_patterns: list[str] | None = None,
+        skip_drive_subdirs: set[str] | None = None,
+        est_gb: float = 0.0,
         report_fn=None,
     ) -> Path:
-        """Resolve model directory: mounted Drive -> local NVMe cache -> Drive API fast pull -> HuggingFace pull."""
+        """Resolve model directory: mounted Drive -> local NVMe cache -> HuggingFace Xet fast pull -> Drive API fallback."""
         if is_drive_mounted():
             drive_src = WEIGHTS_ROOT / local_dir_name
             if drive_src.exists() and any(drive_src.iterdir()):
-                return maybe_stage_to_local_ssd(drive_src, local_dir_name, report_fn)
+                dest_tag = f"{local_dir_name}__note" if skip_drive_subdirs else local_dir_name
+                return maybe_stage_to_local_ssd(
+                    drive_src, dest_tag, report_fn=report_fn, skip_subdirs=skip_drive_subdirs
+                )
 
         local_dest = LOCAL_SSD_ROOT / local_dir_name
         ready_flag = local_dest / ".prism_ready"
         if ready_flag.exists() and local_dest.exists() and any(local_dest.iterdir()):
             return local_dest
 
-        # Headless mode: try pulling from user's Google Drive first (10Gbps internal backbone)
+        # Headless mode: HuggingFace Rust Xet (300-1000 MB/s on GCP) FIRST — 10x faster than Drive REST API (~45 MB/s)!
+        try:
+            if report_fn:
+                report_fn(f"正在连接 HuggingFace Xet 极速通道拉取 {repo_id.split('/')[-1]}...")
+            self._hf_download_with_progress(
+                repo_id,
+                local_dest,
+                allow_patterns=allow_patterns,
+                ignore_patterns=ignore_patterns,
+                est_gb=est_gb,
+                report_fn=report_fn,
+            )
+            ready_flag.write_text("huggingface_xet", encoding="utf-8")
+            return local_dest
+        except Exception as exc:
+            print(f"[PrismWorker] HuggingFace 极速拉取失败，回退至 Google Drive API ({local_dir_name})：{exc}")
+
+        # Fallback: user's Google Drive via REST API (handles gated/private models like FLUX.1-schnell)
         tok = self._fetch_drive_access_token()
         if tok:
-            try:
-                ok = _download_drive_folder_parallel(tok, local_dir_name, local_dest, report_fn=report_fn)
-                if ok:
-                    ready_flag.write_text("drive_api", encoding="utf-8")
-                    return local_dest
-            except Exception as exc:
-                print(f"[PrismWorker] Drive API 拉取回退至 HuggingFace ({local_dir_name})：{exc}")
+            ok = _download_drive_folder_parallel(tok, local_dir_name, local_dest, report_fn=report_fn)
+            if ok:
+                ready_flag.write_text("drive_api", encoding="utf-8")
+                return local_dest
 
-        # Fallback: direct HuggingFace high-speed download to local NVMe SSD
-        from huggingface_hub import snapshot_download
-
-        local_dest.mkdir(parents=True, exist_ok=True)
-        if report_fn:
-            report_fn(f"正在从 Hugging Face 高速拉取 {repo_id} 至本地显存盘...")
-        dl_kwargs: dict[str, Any] = {"repo_id": repo_id, "local_dir": str(local_dest), "max_workers": 8}
-        if allow_patterns:
-            dl_kwargs["allow_patterns"] = allow_patterns
-        snapshot_download(**dl_kwargs)
-        ready_flag.write_text("huggingface", encoding="utf-8")
-        return local_dest
+        raise RuntimeError(f"无法获取模型 {repo_id}：HuggingFace 与 Google Drive 均拉取失败。")
 
     def load_model(self, model_id: str, progress_cb=None) -> None:
         if self.loaded_model_id == model_id and self.pipe is not None:
@@ -512,12 +612,37 @@ class PrismColabWorker:
                 progress_cb(pct, msg)
             print(f"[PrismWorker] {msg}")
 
-        base_load_dir = self._ensure_weight_dir(
-            spec["local_dir_name"],
-            spec["repo_id"],
-            report_fn=lambda m: _say(m, 25),
-        )
         kind = spec["pipeline_kind"]
+        # Fast path: in headless mode for Qwen-Image-2.1 Uncensored, pull the unified repo directly (30.8GB vs 47.2GB — saves 16.3GB!)
+        use_unified_headless = (
+            not is_drive_mounted()
+            and kind == "qwen_image_21_uncensored"
+            and bool(spec.get("headless_full_repo_id"))
+        )
+
+        if use_unified_headless:
+            try:
+                base_load_dir = self._ensure_weight_dir(
+                    spec["headless_dir_name"],
+                    spec["headless_full_repo_id"],
+                    ignore_patterns=["*.png", "*.tsv", "BENCHMARKS.md", "MANIFEST"],
+                    est_gb=float(spec.get("est_headless_gb") or 30.8),
+                    report_fn=lambda m: _say(m, 30),
+                )
+            except Exception:
+                use_unified_headless = False
+
+        if not use_unified_headless:
+            # Even with Drive mounted, skip copying unused 16.3GB official text_encoder when loading uncensored!
+            skip_subs = {"text_encoder"} if kind == "qwen_image_21_uncensored" else None
+            base_load_dir = self._ensure_weight_dir(
+                spec["local_dir_name"],
+                spec["repo_id"],
+                ignore_patterns=["text_encoder/*"] if kind == "qwen_image_21_uncensored" else None,
+                skip_drive_subdirs=skip_subs,
+                est_gb=14.6 if kind == "qwen_image_21_uncensored" else float(spec.get("est_headless_gb") or 0.0),
+                report_fn=lambda m: _say(m, 25),
+            )
 
         if kind in ("qwen_image_21_uncensored", "qwen_image_21_official"):
             vram_gb = vram_mb / 1024.0
@@ -529,11 +654,12 @@ class PrismColabWorker:
             from diffusers import QwenImage21Pipeline
             from transformers import Qwen3VLForConditionalGeneration
 
-            if kind == "qwen_image_21_uncensored":
+            if kind == "qwen_image_21_uncensored" and not use_unified_headless:
                 te_staged = self._ensure_weight_dir(
                     spec["extra_dir_name"],
                     spec["extra_repo_id"],
                     allow_patterns=spec.get("extra_allow_patterns"),
+                    est_gb=16.3,
                     report_fn=lambda m: _say(m, 45),
                 )
                 te_path = te_staged / "text_encoder"
@@ -588,7 +714,7 @@ class PrismColabWorker:
 
             if not loaded_8bit:
                 extra_kwargs: dict[str, Any] = {}
-                if kind == "qwen_image_21_uncensored":
+                if kind == "qwen_image_21_uncensored" and not use_unified_headless:
                     _say("正在加载去审查 Qwen3-VL 文本编码器 (BF16)...", 60)
                     extra_kwargs["text_encoder"] = _from_pretrained_bf16(
                         Qwen3VLForConditionalGeneration, str(te_path)
