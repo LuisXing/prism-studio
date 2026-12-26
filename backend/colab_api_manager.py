@@ -280,7 +280,7 @@ async def _scan_drive_weights_via_api(access_token: str) -> list[str]:
 
 
 def _dedupe_gpu_specs(raw_specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Collapse standard/highmem specs per GPU accelerator, preferring HIGHMEM when eligible."""
+    """Collapse standard/highmem specs per GPU accelerator, keeping all eligible shapes for fallback."""
     by_accel: dict[str, dict[str, Any]] = {}
     for item in raw_specs:
         if not item.get("eligible"):
@@ -292,7 +292,7 @@ def _dedupe_gpu_specs(raw_specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not acc or acc == "NONE":
             continue
         existing = by_accel.get(acc)
-        if existing is None or key.get("shape") == "SHAPE_HIGHMEM":
+        if existing is None:
             meta = ACCEL_META.get(
                 acc,
                 {
@@ -308,9 +308,19 @@ def _dedupe_gpu_specs(raw_specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             by_accel[acc] = {
                 "accelerator": acc,
                 "key": key,
+                "all_keys": [key],
                 "eligible": True,
                 **meta,
             }
+        else:
+            all_keys = list(existing.get("all_keys") or [existing["key"]])
+            if key not in all_keys:
+                if key.get("shape") == "SHAPE_HIGHMEM":
+                    all_keys.insert(0, key)
+                    existing["key"] = key
+                else:
+                    all_keys.append(key)
+            existing["all_keys"] = all_keys
     order = {"L4": 0, "A100": 1, "G4": 2, "H100": 3, "T4": 4}
     return sorted(by_accel.values(), key=lambda x: (order.get(x["accelerator"], 99), x["accelerator"]))
 
@@ -504,15 +514,16 @@ def get_virtual_colab_auto_workers(real_workers: list[dict[str, Any]]) -> list[d
                 "error": booting.get("error"),
             }
         elif last_boot.get("state") == "failed" and last_boot.get("error"):
+            client_err = _friendly_client_error(str(last_boot["error"]), acc)
             status = "error"
-            msg = f"启动失败：{last_boot['error']}"
+            msg = client_err
             boot_info = {
                 "state": "failed",
                 "progress": int(last_boot.get("progress") or 0),
                 "step_index": int(last_boot.get("step_index") or 1),
                 "started_ts": last_boot.get("started_ts"),
                 "log_tail": last_boot.get("log_tail") or "",
-                "error": last_boot.get("error"),
+                "error": client_err,
             }
         else:
             status = "standby"
@@ -868,8 +879,28 @@ def _sanitize_client_log_line(line: str) -> str:
     clean = line.strip()
     if "->" in clean and "http" in clean:
         clean = clean.split("->", 1)[0].strip()
-    clean = clean.replace("colab_worker.py", "推理节点程序").replace("PrismColabWorker", "云端算力节点")
+    clean = (
+        clean.replace("colab_worker.py", "推理节点程序")
+        .replace("PrismColabWorker", "云端算力节点")
+        .replace("Colab", "云端")
+        .replace("colab", "云端")
+    )
     return clean[-100:]
+
+
+def _friendly_client_error(raw_err: str, acc: str) -> str:
+    """Translate raw Google/Colab RPC errors into clean client-facing Chinese without exposing internal provider names."""
+    low = (raw_err or "").lower()
+    if "no_runtimes" in low or "resource_exhausted" in low or "quota" in low:
+        alt = "L4" if acc.upper() != "L4" else "A100"
+        return f"当前 {acc} 云端显卡库存暂时紧张（资源满载），建议切换至 {alt} 显卡，或稍后点击重试。"
+    if "invalid_grant" in low or "oauth" in low or "token" in low or "unauthorized" in low or "401" in low:
+        return "云端算力授权凭证需要刷新，请联系管理员在后台重新授权。"
+    if "timeout" in low or "超时" in raw_err:
+        return f"云端 {acc} 显卡启动响应超时，请点击「重试开机」或切换其他档位显卡。"
+    if "不支持分配" in raw_err:
+        return f"当前算力池暂不支持 {acc} 档位，请切换其他可用显卡。"
+    return f"云端 {acc} 显卡启动遇到临时异常，请点击「重试开机」或切换其他档位显卡。"
 
 
 async def start_colab_runtime(
@@ -933,15 +964,33 @@ async def start_colab_runtime(
             _set_stage(f"步骤 1/4 · 检测到已有 {acc} 实例，正在刷新连接通道...", 18, 1, "allocating")
             rt_obj = await _colab_request("GET", f"{COLAB_API_BASE}/{rname}")
         else:
-            _set_stage(f"步骤 1/4 · 正在分配 {spec_entry['gpu_name']} 实例（通常需 15–45 秒）...", 14, 1, "allocating")
-            op = await _colab_request(
-                "POST",
-                f"{COLAB_API_BASE}/runtimes",
-                params={"requestId": str(uuid.uuid4())},
-                json_body={"runtimeSpec": spec_entry["key"]},
-                timeout=45.0,
-            )
-            rt_obj = await _wait_operation(op, timeout=210.0)
+            # Try all eligible memory shapes (e.g. SHAPE_HIGHMEM first, then fallback to SHAPE_STANDARD on NO_RUNTIMES!)
+            candidate_keys = list(spec_entry.get("all_keys") or [spec_entry["key"]])
+            last_alloc_exc: Exception | None = None
+            rt_obj = None
+            for idx, rspec_key in enumerate(candidate_keys):
+                shape_cn = "高内存" if rspec_key.get("shape") == "SHAPE_HIGHMEM" else "标准内存"
+                if idx == 0:
+                    _set_stage(f"步骤 1/4 · 正在分配 {spec_entry['gpu_name']}（{shape_cn}，通常需 15–45 秒）...", 14, 1, "allocating")
+                else:
+                    _set_stage(f"步骤 1/4 · {acc} 高内存库存紧张，自动切换申请 {shape_cn} 规格...", 16, 1, "allocating")
+                try:
+                    op = await _colab_request(
+                        "POST",
+                        f"{COLAB_API_BASE}/runtimes",
+                        params={"requestId": str(uuid.uuid4())},
+                        json_body={"runtimeSpec": rspec_key},
+                        timeout=45.0,
+                    )
+                    rt_obj = await _wait_operation(op, timeout=210.0)
+                    last_alloc_exc = None
+                    break
+                except Exception as alloc_exc:
+                    last_alloc_exc = alloc_exc
+                    if "NO_RUNTIMES" not in str(alloc_exc) and "resource_exhausted" not in str(alloc_exc).lower():
+                        raise
+            if last_alloc_exc is not None or rt_obj is None:
+                raise last_alloc_exc or RuntimeError(f"无法分配 {acc} 实例")
             rname = rt_obj.get("name") or ""
             if rname and not (rt_obj.get("connectionInfo") or {}).get("url"):
                 rt_obj = await _colab_request("GET", f"{COLAB_API_BASE}/{rname}")
@@ -1062,9 +1111,10 @@ async def start_colab_runtime(
         }
     except Exception as exc:
         err_msg = str(exc)
+        client_msg = _friendly_client_error(err_msg, acc)
         fail_entry = {
             "state": "failed",
-            "stage": f"开机失败：{err_msg}",
+            "stage": client_msg,
             "progress": _BOOTING_ACCELS.get(acc, {}).get("progress", 0),
             "step_index": _BOOTING_ACCELS.get(acc, {}).get("step_index", 1),
             "started_ts": started_ts,
@@ -1073,7 +1123,7 @@ async def start_colab_runtime(
         }
         _save_boot_status(acc, fail_entry)
         save_colab_api_state({"last_error": err_msg})
-        _update_queued_jobs_stage(f"云端显卡启动失败：{err_msg}")
+        _update_queued_jobs_stage(client_msg)
         raise
     finally:
         _BOOTING_ACCELS.pop(acc, None)
