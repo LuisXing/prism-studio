@@ -14,10 +14,14 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import type { AssetItem } from '../types'
+import { withAccessUrl } from '../api/client'
+import type { AssetItem, TaskType } from '../types'
 
 interface Props {
   items: AssetItem[]
+  allowDelete?: boolean
+  allowDownload?: boolean
+  allowedTasks?: TaskType[]
   onRescan: () => Promise<void>
   onToggleFavorite: (assetId: string) => void
   onDelete: (assetId: string) => Promise<void>
@@ -41,6 +45,9 @@ const TASK_LABELS: Record<string, string> = {
 
 export const CloudGallery: React.FC<Props> = ({
   items,
+  allowDelete = true,
+  allowDownload = true,
+  allowedTasks = ['t2i', 'i2i', 't2v', 'i2v'],
   onRescan,
   onToggleFavorite,
   onDelete,
@@ -179,10 +186,10 @@ export const CloudGallery: React.FC<Props> = ({
                 className="relative aspect-[4/3] bg-black/60 overflow-hidden cursor-pointer"
               >
                 {item.media_type === 'video' ? (
-                  <video src={item.url} muted loop playsInline className="w-full h-full object-cover" />
+                  <video src={withAccessUrl(item.url)} muted loop playsInline className="w-full h-full object-cover" />
                 ) : (
                   <img
-                    src={item.url}
+                    src={withAccessUrl(item.url)}
                     alt={item.prompt || item.filename}
                     loading="lazy"
                     className="w-full h-full object-cover group-hover:scale-[1.03] transition duration-300"
@@ -223,40 +230,48 @@ export const CloudGallery: React.FC<Props> = ({
                   <div className="flex items-center gap-1">
                     {item.media_type === 'image' && (
                       <>
-                        <button
-                          type="button"
-                          onClick={() => onSendToMode('i2i', item)}
-                          className="px-2 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/30 text-[11px] text-indigo-300 flex items-center gap-1 cursor-pointer"
-                        >
-                          <Layers className="h-3 w-3" /> 改图
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onSendToMode('i2v', item)}
-                          className="px-2 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/30 text-[11px] text-sky-300 flex items-center gap-1 cursor-pointer"
-                        >
-                          <Play className="h-3 w-3" /> 动起来
-                        </button>
+                        {allowedTasks.includes('i2i') && (
+                          <button
+                            type="button"
+                            onClick={() => onSendToMode('i2i', item)}
+                            className="px-2 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/30 text-[11px] text-indigo-300 flex items-center gap-1 cursor-pointer"
+                          >
+                            <Layers className="h-3 w-3" /> 改图
+                          </button>
+                        )}
+                        {allowedTasks.includes('i2v') && (
+                          <button
+                            type="button"
+                            onClick={() => onSendToMode('i2v', item)}
+                            className="px-2 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/30 text-[11px] text-sky-300 flex items-center gap-1 cursor-pointer"
+                          >
+                            <Play className="h-3 w-3" /> 动起来
+                          </button>
+                        )}
                       </>
                     )}
                   </div>
                   <div className="flex items-center gap-1">
-                    <a
-                      href={item.url}
-                      download={item.filename}
-                      className="p-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 hover:text-white"
-                      title="下载原文件"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => onDelete(item.asset_id)}
-                      className="p-1.5 rounded-lg bg-white/5 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
-                      title="删除作品"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    {allowDownload && (
+                      <a
+                        href={withAccessUrl(item.url)}
+                        download={item.filename}
+                        className="p-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 hover:text-white"
+                        title="下载原文件"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                      </a>
+                    )}
+                    {allowDelete && (
+                      <button
+                        type="button"
+                        onClick={() => onDelete(item.asset_id)}
+                        className="p-1.5 rounded-lg bg-white/5 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
+                        title="删除作品"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
@@ -277,9 +292,9 @@ export const CloudGallery: React.FC<Props> = ({
           >
             <div className="lg:col-span-8 bg-[#05070c] flex items-center justify-center p-4 min-h-[320px]">
               {lightbox.media_type === 'video' ? (
-                <video src={lightbox.url} controls autoPlay loop className="max-h-[75vh] max-w-full rounded-xl" />
+                <video src={withAccessUrl(lightbox.url)} controls autoPlay loop className="max-h-[75vh] max-w-full rounded-xl" />
               ) : (
-                <img src={lightbox.url} alt={lightbox.filename} className="max-h-[75vh] max-w-full object-contain rounded-xl" />
+                <img src={withAccessUrl(lightbox.url)} alt={lightbox.filename} className="max-h-[75vh] max-w-full object-contain rounded-xl" />
               )}
             </div>
             <div className="lg:col-span-4 p-5 border-t lg:border-t-0 lg:border-l border-white/10 flex flex-col justify-between gap-4 overflow-y-auto">
@@ -332,26 +347,30 @@ export const CloudGallery: React.FC<Props> = ({
                 <div className="grid grid-cols-2 gap-2">
                   {lightbox.media_type === 'image' && (
                     <>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onSendToMode('i2i', lightbox)
-                          setLightbox(null)
-                        }}
-                        className="py-2 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/35 text-xs font-medium text-indigo-200 border border-indigo-400/30 cursor-pointer"
-                      >
-                        发往图生图精修
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onSendToMode('i2v', lightbox)
-                          setLightbox(null)
-                        }}
-                        className="py-2 rounded-xl bg-sky-500/20 hover:bg-sky-500/35 text-xs font-medium text-sky-200 border border-sky-400/30 cursor-pointer"
-                      >
-                        图生视频动起来
-                      </button>
+                      {allowedTasks.includes('i2i') && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSendToMode('i2i', lightbox)
+                            setLightbox(null)
+                          }}
+                          className="py-2 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/35 text-xs font-medium text-indigo-200 border border-indigo-400/30 cursor-pointer"
+                        >
+                          发往图生图精修
+                        </button>
+                      )}
+                      {allowedTasks.includes('i2v') && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSendToMode('i2v', lightbox)
+                            setLightbox(null)
+                          }}
+                          className="py-2 rounded-xl bg-sky-500/20 hover:bg-sky-500/35 text-xs font-medium text-sky-200 border border-sky-400/30 cursor-pointer"
+                        >
+                          图生视频动起来
+                        </button>
+                      )}
                     </>
                   )}
                 </div>
@@ -366,13 +385,15 @@ export const CloudGallery: React.FC<Props> = ({
                   >
                     复用提示词
                   </button>
-                  <a
-                    href={lightbox.url}
-                    download={lightbox.filename}
-                    className="py-2 rounded-xl bg-gradient-to-r from-indigo-500 to-sky-500 text-xs font-medium text-white text-center"
-                  >
-                    下载原文件
-                  </a>
+                  {allowDownload && (
+                    <a
+                      href={withAccessUrl(lightbox.url)}
+                      download={lightbox.filename}
+                      className="py-2 rounded-xl bg-gradient-to-r from-indigo-500 to-sky-500 text-xs font-medium text-white text-center"
+                    >
+                      下载原文件
+                    </a>
+                  )}
                 </div>
               </div>
             </div>

@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import json
 import os
+import socket
 import ssl
 import time
 import urllib.parse
@@ -86,6 +87,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "drive_models": [],
     "active_runtimes": [],
     "runtime_worker_map": {},  # runtime_name -> {worker_id, accelerator, started_at, last_activity_ts, kernel_id, boot_state, boot_message}
+    "boot_status": {},  # accelerator -> {state, stage, progress, step_index, started_ts, log_tail, error, updated_at}
     "last_synced_at": None,
     "last_error": None,
 }
@@ -93,7 +95,7 @@ DEFAULT_STATE: dict[str, Any] = {
 # In-memory token & boot coordination (single-process uvicorn)
 _ACCESS_TOKEN_CACHE: dict[str, Any] = {"token": None, "expires_at": 0.0}
 _BOOT_LOCK = asyncio.Lock()
-_BOOTING_ACCELS: dict[str, dict[str, Any]] = {}  # accelerator -> {stage, progress, started_at, runtime_name, error}
+_BOOTING_ACCELS: dict[str, dict[str, Any]] = {}  # accelerator -> {state, stage, progress, step_index, started_ts, runtime_name, log_tail, error}
 
 
 def _default_control_plane_url() -> str:
@@ -394,11 +396,16 @@ def get_colab_api_summary(include_admin_details: bool = False) -> dict[str, Any]
     state = load_colab_api_state()
     configured = creds is not None
 
+    boot_status_persisted = state.get("boot_status") or {}
     booting_list = [
         {
             "accelerator": acc,
+            "state": info.get("state", "booting"),
             "stage": info.get("stage", ""),
             "progress": info.get("progress", 0),
+            "step_index": info.get("step_index", 1),
+            "started_ts": info.get("started_ts"),
+            "log_tail": info.get("log_tail", ""),
             "error": info.get("error"),
         }
         for acc, info in _BOOTING_ACCELS.items()
@@ -414,6 +421,7 @@ def get_colab_api_summary(include_admin_details: bool = False) -> dict[str, Any]
         "eligible_specs": state.get("eligible_specs") or [],
         "drive_models": state.get("drive_models") or [],
         "booting": booting_list,
+        "boot_status": boot_status_persisted,
         "active_runtime_count": len(state.get("active_runtimes") or []),
         "last_synced_at": state.get("last_synced_at"),
         "last_error": state.get("last_error"),
@@ -473,6 +481,7 @@ def get_virtual_colab_auto_workers(real_workers: list[dict[str, Any]]) -> list[d
     )
 
     virtual: list[dict[str, Any]] = []
+    persisted_boot = state.get("boot_status") or {}
     for acc in enabled:
         spec = eligible_by_acc.get(acc)
         if not spec:
@@ -482,12 +491,34 @@ def get_virtual_colab_auto_workers(real_workers: list[dict[str, Any]]) -> list[d
             continue
 
         booting = _BOOTING_ACCELS.get(acc)
-        status = "loading" if booting else "online"
-        msg = (
-            booting.get("stage") or f"正在启动云端显卡 {spec['gpu_name']}..."
-            if booting
-            else "按需自动唤醒 · 提交任务自动开机，空闲自动休眠"
-        )
+        last_boot = persisted_boot.get(acc) or {}
+        if booting:
+            status = "loading"
+            msg = booting.get("stage") or f"正在启动云端显卡 {spec['gpu_name']}..."
+            boot_info = {
+                "state": booting.get("state") or "booting",
+                "progress": int(booting.get("progress") or 10),
+                "step_index": int(booting.get("step_index") or 1),
+                "started_ts": booting.get("started_ts"),
+                "log_tail": booting.get("log_tail") or "",
+                "error": booting.get("error"),
+            }
+        elif last_boot.get("state") == "failed" and last_boot.get("error"):
+            status = "error"
+            msg = f"启动失败：{last_boot['error']}"
+            boot_info = {
+                "state": "failed",
+                "progress": int(last_boot.get("progress") or 0),
+                "step_index": int(last_boot.get("step_index") or 1),
+                "started_ts": last_boot.get("started_ts"),
+                "log_tail": last_boot.get("log_tail") or "",
+                "error": last_boot.get("error"),
+            }
+        else:
+            status = "standby"
+            msg = "当前未开机（零消耗）· 提交任务或点击预热自动唤醒"
+            boot_info = None
+
         virtual.append(
             {
                 "worker_id": f"colab-auto-{acc}",
@@ -504,6 +535,7 @@ def get_virtual_colab_auto_workers(real_workers: list[dict[str, Any]]) -> list[d
                 "supported_tasks": spec.get("supported_tasks") or ["t2i", "i2i", "t2v", "i2v"],
                 "status": status,
                 "status_message": msg,
+                "boot_info": boot_info,
                 "current_job_id": None,
                 "seconds_since_heartbeat": 0,
                 "created_at": state.get("last_synced_at") or utc_now_iso(),
@@ -601,11 +633,12 @@ def _build_headless_bootstrap_code(
         "quantize_8bit": bool(quantize_8bit),
         "preload_model": preload_model or "",
     }
+    cfg_json = json.dumps(cfg, ensure_ascii=False)
     return f"""
 import importlib, json, os, subprocess, sys, time, traceback
 from pathlib import Path
 
-CFG = {json.dumps(cfg, ensure_ascii=False)}
+CFG = json.loads({cfg_json!r})
 WORKER_DIR = Path("/content/prism_worker")
 WORKER_DIR.mkdir(parents=True, exist_ok=True)
 LOG_PATH = WORKER_DIR / "worker.log"
@@ -686,9 +719,14 @@ except Exception:
 
 
 async def _launch_code_on_runtime(conn_url: str, proxy_token: str, code: str) -> str:
-    """Create a Jupyter kernel on the Colab runtime, submit execute_request, wait until busy, and detach."""
+    """Create a Jupyter kernel on the Colab runtime, submit execute_request over IPv4 WebSocket, verify busy & no immediate error."""
     base = conn_url.rstrip("/")
     headers = {PROXY_HEADER: proxy_token}
+    ws_headers = {
+        PROXY_HEADER: proxy_token,
+        "Origin": base,
+        "X-Colab-Client-Agent": "vscode",
+    }
 
     async with httpx.AsyncClient(timeout=45.0) as client:
         kr = await client.post(f"{base}/api/kernels", headers=headers, json={})
@@ -711,6 +749,7 @@ async def _launch_code_on_runtime(conn_url: str, proxy_token: str, code: str) ->
             "msg_id": msg_id,
             "username": "prism-studio",
             "session": session_id,
+            "date": dt.datetime.now(dt.timezone.utc).isoformat(),
             "msg_type": "execute_request",
             "version": "5.3",
         },
@@ -727,23 +766,34 @@ async def _launch_code_on_runtime(conn_url: str, proxy_token: str, code: str) ->
     }
 
     ssl_ctx = ssl.create_default_context() if ws_scheme == "wss" else None
-    connect_kwargs: dict[str, Any] = {"open_timeout": 30, "close_timeout": 5}
+    connect_kwargs: dict[str, Any] = {
+        "open_timeout": 20,
+        "close_timeout": 5,
+        "family": socket.AF_INET,
+    }
     if ssl_ctx is not None:
         connect_kwargs["ssl"] = ssl_ctx
 
     try:
-        ws_cm = websockets.connect(ws_url, additional_headers=headers, **connect_kwargs)
+        ws_cm = websockets.connect(ws_url, additional_headers=ws_headers, **connect_kwargs)
     except TypeError:
-        ws_cm = websockets.connect(ws_url, extra_headers=headers, **connect_kwargs)
+        connect_kwargs.pop("family", None)
+        ws_cm = websockets.connect(ws_url, extra_headers=ws_headers, **connect_kwargs)
 
+    confirmed_busy = False
     async with ws_cm as ws:
         await ws.send(json.dumps(execute_msg))
-        deadline = time.monotonic() + 25.0
+        deadline = time.monotonic() + 20.0
+        busy_at: float | None = None
         while time.monotonic() < deadline:
+            wait_sec = 1.5 if confirmed_busy else 4.0
             try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                raw = await asyncio.wait_for(ws.recv(), timeout=wait_sec)
             except asyncio.TimeoutError:
-                break
+                if confirmed_busy:
+                    # Stayed busy for 1.5s without immediate syntax/runtime error — healthy!
+                    break
+                continue
             try:
                 frame = json.loads(raw) if isinstance(raw, (str, bytes)) else {}
             except Exception:
@@ -751,11 +801,19 @@ async def _launch_code_on_runtime(conn_url: str, proxy_token: str, code: str) ->
             parent_id = (frame.get("parent_header") or {}).get("msg_id")
             mtype = (frame.get("header") or {}).get("msg_type")
             content = frame.get("content") or {}
-            if parent_id == msg_id and mtype == "status" and content.get("execution_state") == "busy":
-                # Detached kernel is now actively executing bootstrap & worker!
+            if parent_id == msg_id:
+                if mtype == "status" and content.get("execution_state") == "busy":
+                    confirmed_busy = True
+                    busy_at = time.monotonic()
+                elif mtype == "error":
+                    raise RuntimeError(f"远端内核启动报错：{content.get('ename')}: {content.get('evalue')}")
+                elif mtype == "status" and content.get("execution_state") == "idle" and confirmed_busy:
+                    raise RuntimeError("远端内核启动脚本意外提前退出（可能存在依赖或语法异常）")
+            if confirmed_busy and busy_at and (time.monotonic() - busy_at) >= 1.8:
                 break
-            if parent_id == msg_id and mtype == "error":
-                raise RuntimeError(f"Colab 内核引导报错：{content.get('ename')}: {content.get('evalue')}")
+
+    if not confirmed_busy:
+        raise RuntimeError("向远端 Jupyter 内核下发启动指令超时（未收到执行确认）")
 
     return kernel_id
 
@@ -772,6 +830,22 @@ def _update_queued_jobs_stage(text: str, progress: int | None = None) -> None:
         pass
 
 
+def _save_boot_status(acc: str, entry: dict[str, Any]) -> None:
+    st = load_colab_api_state()
+    bs = dict(st.get("boot_status") or {})
+    bs[acc] = {**entry, "updated_at": utc_now_iso()}
+    save_colab_api_state({"boot_status": bs})
+
+
+def _sanitize_client_log_line(line: str) -> str:
+    """Keep real boot progress informative for clients while stripping internal URLs/Colab names."""
+    clean = line.strip()
+    if "->" in clean and "http" in clean:
+        clean = clean.split("->", 1)[0].strip()
+    clean = clean.replace("colab_worker.py", "推理节点程序").replace("PrismColabWorker", "云端算力节点")
+    return clean[-100:]
+
+
 async def start_colab_runtime(
     accelerator: str = "L4",
     *,
@@ -780,22 +854,33 @@ async def start_colab_runtime(
 ) -> dict[str, Any]:
     """Provision (or reuse) a headless Colab GPU runtime via official API and launch PrismColabWorker."""
     acc = accelerator.upper()
+    started_ts = time.time()
     async with _BOOT_LOCK:
         if acc in _BOOTING_ACCELS:
             return {"status": "already_booting", "accelerator": acc, **_BOOTING_ACCELS[acc]}
 
         _BOOTING_ACCELS[acc] = {
-            "stage": f"正在通过云端算力 API 检查并分配 {acc} 显卡...",
+            "state": "allocating",
+            "stage": f"步骤 1/4 · 正在向云端申请 {acc} 显卡实例...",
             "progress": 8,
+            "step_index": 1,
             "started_at": utc_now_iso(),
+            "started_ts": started_ts,
             "runtime_name": None,
+            "log_tail": "",
             "error": None,
         }
+        _save_boot_status(acc, _BOOTING_ACCELS[acc])
 
-    def _set_stage(stage: str, pct: int) -> None:
+    def _set_stage(stage: str, pct: int, step_index: int = 1, state_name: str = "allocating", log_tail: str | None = None) -> None:
         if acc in _BOOTING_ACCELS:
+            _BOOTING_ACCELS[acc]["state"] = state_name
             _BOOTING_ACCELS[acc]["stage"] = stage
             _BOOTING_ACCELS[acc]["progress"] = pct
+            _BOOTING_ACCELS[acc]["step_index"] = step_index
+            if log_tail is not None:
+                _BOOTING_ACCELS[acc]["log_tail"] = log_tail
+            _save_boot_status(acc, _BOOTING_ACCELS[acc])
         _update_queued_jobs_stage(stage, pct)
 
     try:
@@ -819,10 +904,10 @@ async def start_colab_runtime(
 
         if rt_obj:
             rname = rt_obj["name"]
-            _set_stage(f"检测到已分配的 {acc} 显卡实例，正在刷新连接凭证...", 22)
+            _set_stage(f"步骤 1/4 · 检测到已有 {acc} 实例，正在刷新连接通道...", 18, 1, "allocating")
             rt_obj = await _colab_request("GET", f"{COLAB_API_BASE}/{rname}")
         else:
-            _set_stage(f"正在向 Google 云端申请 {spec_entry['gpu_name']} 实例（通常需 15–45 秒）...", 15)
+            _set_stage(f"步骤 1/4 · 正在分配 {spec_entry['gpu_name']} 实例（通常需 15–45 秒）...", 14, 1, "allocating")
             op = await _colab_request(
                 "POST",
                 f"{COLAB_API_BASE}/runtimes",
@@ -840,10 +925,10 @@ async def start_colab_runtime(
         conn_url = conn.get("url")
         proxy_token = conn.get("token")
         if not conn_url or not proxy_token:
-            raise RuntimeError("Colab 运行时已分配，但未返回有效的 Jupyter connectionInfo")
+            raise RuntimeError("云端显卡已分配，但未返回有效连接凭证")
 
         _BOOTING_ACCELS[acc]["runtime_name"] = rname
-        _set_stage(f"{spec_entry['gpu_name']} 已就绪，正在远程安装 8-bit 加速环境并启动算力节点（约 1–2 分钟）...", 32)
+        _set_stage(f"步骤 2/4 · {spec_entry['gpu_name']} 已开机，正在连接远端内核并安装 8-bit 加速依赖...", 28, 2, "installing")
 
         worker_name = f"云端-{acc}-自动节点"
         code = _build_headless_bootstrap_code(
@@ -869,17 +954,18 @@ async def start_colab_runtime(
             "started_ts": now_ts,
             "last_activity_ts": now_ts,
             "triggered_by": triggered_by,
-            "boot_state": "bootstrapping",
-            "boot_message": "远程环境安装中（bitsandbytes / diffusers），完成后将自动上线",
+            "boot_state": "installing",
+            "boot_message": "远端内核已启动，正在安装 bitsandbytes / diffusers...",
         }
         save_colab_api_state({"runtime_worker_map": rmap})
         await sync_colab_api_state()
 
-        # Poll up to 4 minutes for the remote worker to finish pip install & register online
-        deadline = time.monotonic() + 260.0
+        # Poll up to 4.5 minutes for remote worker to finish pip install & register online
+        deadline = time.monotonic() + 270.0
         registered_wid: str | None = None
+        last_log_seen = ""
         while time.monotonic() < deadline:
-            await asyncio.sleep(4.0)
+            await asyncio.sleep(3.0)
             workers = list_workers()
             matched = next(
                 (
@@ -894,7 +980,7 @@ async def start_colab_runtime(
                 registered_wid = matched["worker_id"]
                 break
 
-            # Read tail of /content/prism_worker/worker.log over Jupyter Contents API for real-time progress!
+            # Read real-time /content/prism_worker/worker.log over Jupyter Contents API
             try:
                 async with httpx.AsyncClient(timeout=10.0) as client:
                     lr = await client.get(
@@ -906,31 +992,41 @@ async def start_colab_runtime(
                         txt = str(lr.json().get("content") or "").strip()
                         lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
                         if lines:
-                            last_ln = lines[-1][-120:]
-                            if "diffusers" in last_ln.lower():
-                                _set_stage("正在安装推理引擎 diffusers，即将上线...", 48)
-                            elif "colab_worker" in last_ln.lower() or "启动" in last_ln:
-                                _set_stage("依赖安装完成，正在向中台注册显卡节点...", 60)
-                            elif "traceback" in txt.lower() or "error:" in last_ln.lower():
-                                raise RuntimeError(f"远程启动日志报错：{last_ln}")
+                            last_ln = lines[-1]
+                            last_log_seen = _sanitize_client_log_line(last_ln)
+                            if "traceback" in txt.lower() or "calledprocesserror" in txt.lower():
+                                err_ln = lines[-1][-180:]
+                                raise RuntimeError(f"远端安装/启动失败：{err_ln}")
+                            if "启动 prismcolabworker" in last_ln.lower() or "注册成功" in last_ln:
+                                _set_stage("步骤 3/4 · 依赖安装完毕，正在向中台注册显卡上线...", 85, 3, "registering", last_log_seen)
+                            elif "拉取最新" in last_ln:
+                                _set_stage("步骤 3/4 · 正在同步推理节点脚本并准备上线...", 72, 3, "registering", last_log_seen)
+                            elif "diffusers" in last_ln.lower():
+                                _set_stage("步骤 2/4 · 正在安装最新版 diffusers 推理引擎...", 54, 2, "installing", last_log_seen)
+                            elif "基础依赖" in last_ln or "pip" in last_ln.lower():
+                                _set_stage("步骤 2/4 · 正在安装 8-bit 量化与加速依赖 (约 1 分钟)...", 38, 2, "installing", last_log_seen)
+                            else:
+                                _set_stage(f"步骤 2/4 · {last_log_seen}", max(34, _BOOTING_ACCELS[acc]["progress"]), 2, "installing", last_log_seen)
             except RuntimeError:
                 raise
             except Exception:
                 pass
+
+        if not registered_wid:
+            raise RuntimeError(
+                f"显卡已开机但等待节点上线超时（最后日志：{last_log_seen or '未收到注册心跳'}），请在后台查看启动日志或重启实例。"
+            )
 
         cur_state = load_colab_api_state()
         rmap = dict(cur_state.get("runtime_worker_map") or {})
         if rname in rmap:
             rmap[rname]["worker_id"] = registered_wid
             rmap[rname]["last_activity_ts"] = time.time()
-            rmap[rname]["boot_state"] = "online" if registered_wid else "timeout_waiting_register"
-            rmap[rname]["boot_message"] = (
-                "算力节点已注册上线" if registered_wid else "运行时已开机，仍在安装依赖中（稍后自动上线）"
-            )
+            rmap[rname]["boot_state"] = "online"
+            rmap[rname]["boot_message"] = "算力节点已成功上线"
             save_colab_api_state({"runtime_worker_map": rmap})
 
-        if registered_wid:
-            _set_stage(f"{spec_entry['gpu_name']} 已上线，正在认领任务并准备模型...", 65)
+        _set_stage(f"步骤 4/4 · {spec_entry['gpu_name']} 已成功挂上！正在接单准备模型...", 100, 4, "online", last_log_seen)
         return {
             "ok": True,
             "runtime_name": rname,
@@ -939,10 +1035,19 @@ async def start_colab_runtime(
             "worker_id": registered_wid,
         }
     except Exception as exc:
-        if acc in _BOOTING_ACCELS:
-            _BOOTING_ACCELS[acc]["error"] = str(exc)
-        save_colab_api_state({"last_error": str(exc)})
-        _update_queued_jobs_stage(f"云端显卡自动开机失败：{exc}")
+        err_msg = str(exc)
+        fail_entry = {
+            "state": "failed",
+            "stage": f"开机失败：{err_msg}",
+            "progress": _BOOTING_ACCELS.get(acc, {}).get("progress", 0),
+            "step_index": _BOOTING_ACCELS.get(acc, {}).get("step_index", 1),
+            "started_ts": started_ts,
+            "log_tail": _BOOTING_ACCELS.get(acc, {}).get("log_tail", ""),
+            "error": err_msg,
+        }
+        _save_boot_status(acc, fail_entry)
+        save_colab_api_state({"last_error": err_msg})
+        _update_queued_jobs_stage(f"云端显卡启动失败：{err_msg}")
         raise
     finally:
         _BOOTING_ACCELS.pop(acc, None)

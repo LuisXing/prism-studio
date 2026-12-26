@@ -35,6 +35,15 @@ export interface ModelSpec {
   loaded_on_workers: string[]
 }
 
+export interface WorkerBootInfo {
+  state: 'allocating' | 'installing' | 'registering' | 'online' | 'failed' | string
+  progress: number
+  step_index: number
+  started_ts?: number | null
+  log_tail?: string
+  error?: string | null
+}
+
 export interface WorkerNode {
   worker_id: string
   name: string
@@ -48,11 +57,53 @@ export interface WorkerNode {
   loaded_model_id?: string | null
   installed_models: string[]
   supported_tasks: TaskType[]
-  status: 'online' | 'busy' | 'loading' | 'offline'
+  status: 'online' | 'busy' | 'loading' | 'standby' | 'error' | 'offline'
   status_message: string
+  boot_info?: WorkerBootInfo | null
   current_job_id?: string | null
   seconds_since_heartbeat: number
   created_at: string
+}
+
+export interface AccessLinkPermissions {
+  allowed_tasks: TaskType[]
+  allowed_models: string[]
+  allowed_gpus: string[]
+  allow_auto_boot: boolean
+  allow_compute_tab: boolean
+  allow_delete_assets: boolean
+  allow_download: boolean
+  max_jobs: number
+}
+
+export interface AccessProfile {
+  mode: 'default' | 'admin' | 'link'
+  label: string
+  workspace_id: string
+  history_mode: 'isolated' | 'include_legacy' | 'default'
+  permissions: AccessLinkPermissions
+  jobs_used: number
+  max_jobs: number
+  jobs_remaining: number | null
+  expires_at?: string | null
+  require_access_link: boolean
+}
+
+export interface AccessLinkItem {
+  link_id: string
+  token: string
+  label: string
+  workspace_id: string
+  history_mode: 'isolated' | 'include_legacy'
+  permissions: AccessLinkPermissions
+  jobs_used: number
+  is_active: boolean
+  expires_at?: string | null
+  created_at: string
+  last_used_at?: string | null
+  share_url: string
+  asset_count?: number
+  job_count?: number
 }
 
 export interface GpuTier {
@@ -204,8 +255,12 @@ export interface ColabActiveRuntime {
 
 export interface ColabBootingInfo {
   accelerator: string
+  state?: string
   stage: string
   progress: number
+  step_index?: number
+  started_ts?: number | null
+  log_tail?: string
   error?: string | null
 }
 
@@ -219,6 +274,7 @@ export interface ColabApiStatus {
   eligible_specs: ColabEligibleGpu[]
   drive_models: string[]
   booting: ColabBootingInfo[]
+  boot_status?: Record<string, WorkerBootInfo & { stage?: string; updated_at?: string }>
   active_runtime_count: number
   last_synced_at?: string | null
   last_error?: string | null
@@ -234,6 +290,7 @@ export interface BootstrapResponse {
   output_dir: string
   public_url?: string | null
   is_local_admin: boolean
+  access_profile?: AccessProfile
   modal: ModalStatus
   colab_api: ColabApiStatus
   workers: WorkerNode[]

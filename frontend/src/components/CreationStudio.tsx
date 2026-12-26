@@ -20,8 +20,9 @@ import {
   Wand2,
   X,
 } from 'lucide-react'
-import { api } from '../api/client'
+import { api, withAccessUrl } from '../api/client'
 import type {
+  AccessLinkPermissions,
   AssetItem,
   JobItem,
   ModelSpec,
@@ -45,6 +46,7 @@ interface Props {
   setRefAssets: React.Dispatch<React.SetStateAction<AssetItem[]>>
   models: ModelSpec[]
   workers: WorkerNode[]
+  permissions?: AccessLinkPermissions
   imageResolutions: Record<string, ResolutionPreset>
   videoResolutions: Record<string, ResolutionPreset>
   jobs: JobItem[]
@@ -79,6 +81,7 @@ export const CreationStudio: React.FC<Props> = ({
   setRefAssets,
   models,
   workers,
+  permissions,
   imageResolutions,
   videoResolutions,
   jobs,
@@ -90,6 +93,11 @@ export const CreationStudio: React.FC<Props> = ({
   onGoCompute,
   onToast,
 }) => {
+  const allowedTasks = permissions?.allowed_tasks || ['t2i', 'i2i', 't2v', 'i2v']
+  const allowComputeTab = permissions?.allow_compute_tab ?? true
+  const allowDownload = permissions?.allow_download ?? true
+  const visibleModeTabs = useMemo(() => MODE_TABS.filter((m) => allowedTasks.includes(m.id)), [allowedTasks])
+
   const isVideo = taskType === 't2v' || taskType === 'i2v'
   const needsRef = taskType === 'i2i' || taskType === 'i2v'
 
@@ -99,6 +107,10 @@ export const CreationStudio: React.FC<Props> = ({
     [compatibleModels, selectedModelId],
   )
   const onlineWorkers = useMemo(() => workers.filter((w) => w.status !== 'offline'), [workers])
+  const liveReadyCount = useMemo(
+    () => onlineWorkers.filter((w) => w.provider !== 'colab_auto' && w.status !== 'error').length,
+    [onlineWorkers],
+  )
 
   const resMap = isVideo ? videoResolutions : imageResolutions
   const resKeys = Object.keys(resMap)
@@ -259,9 +271,12 @@ export const CreationStudio: React.FC<Props> = ({
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
       {/* LEFT CONTROL PANEL */}
       <div className="lg:col-span-5 xl:col-span-4 flex flex-col gap-4">
-        {/* 4-Mode Selector */}
-        <div className="studio-glass rounded-2xl p-1.5 grid grid-cols-4 gap-1">
-          {MODE_TABS.map((m) => {
+        {/* Mode Selector */}
+        <div
+          className="studio-glass rounded-2xl p-1.5 grid gap-1"
+          style={{ gridTemplateColumns: `repeat(${Math.max(1, visibleModeTabs.length)}, minmax(0, 1fr))` }}
+        >
+          {visibleModeTabs.map((m) => {
             const active = taskType === m.id
             return (
               <button
@@ -294,13 +309,15 @@ export const CreationStudio: React.FC<Props> = ({
                   <Cpu className="h-3.5 w-3.5 text-sky-400" />
                   算力显卡
                 </label>
-                <button
-                  type="button"
-                  onClick={onGoCompute}
-                  className="text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer"
-                >
-                  显卡中心 →
-                </button>
+                {allowComputeTab && (
+                  <button
+                    type="button"
+                    onClick={onGoCompute}
+                    className="text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer"
+                  >
+                    显卡状态 →
+                  </button>
+                )}
               </div>
               <select
                 value={selectedWorkerId}
@@ -308,15 +325,21 @@ export const CreationStudio: React.FC<Props> = ({
                 className="w-full bg-[#0d111b] border border-white/10 rounded-xl px-2.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
               >
                 <option value="auto">
-                  {onlineWorkers.length > 0
-                    ? `智能调度（${onlineWorkers.length} 张显卡在线）`
-                    : '暂无在线显卡'}
+                  {liveReadyCount > 0
+                    ? `智能调度（${liveReadyCount} 张真卡在线）`
+                    : onlineWorkers.length > 0
+                      ? '智能调度（按需自动开机）'
+                      : '暂无可用显卡'}
                 </option>
                 {onlineWorkers.map((w) => (
                   <option key={w.worker_id} value={w.worker_id}>
-                    {w.provider === 'colab_auto'
-                      ? `⚡ ${w.gpu_name} (按需自动唤醒)`
-                      : `● ${w.gpu_name} (${Math.round(w.vram_total_mb / 1024)}GB)`}
+                    {w.status === 'error'
+                      ? `⚠ ${w.gpu_name} (启动失败·可重试)`
+                      : w.provider === 'colab_auto'
+                        ? w.status === 'loading'
+                          ? `⟳ ${w.gpu_name} (开机中 ${w.boot_info?.progress ?? 15}%)`
+                          : `○ ${w.gpu_name} (待命·自动开机)`
+                        : `● ${w.gpu_name} (${Math.round(w.vram_total_mb / 1024)}GB · 在线)`}
                   </option>
                 ))}
               </select>
@@ -377,7 +400,7 @@ export const CreationStudio: React.FC<Props> = ({
                     key={asset.asset_id}
                     className="relative group aspect-square rounded-xl overflow-hidden border border-white/10 bg-black/40"
                   >
-                    <img src={asset.url} alt={asset.filename} className="w-full h-full object-cover" />
+                    <img src={withAccessUrl(asset.url)} alt={asset.filename} className="w-full h-full object-cover" />
                     <button
                       type="button"
                       onClick={() => setRefAssets((prev) => prev.filter((x) => x.asset_id !== asset.asset_id))}
@@ -674,20 +697,24 @@ export const CreationStudio: React.FC<Props> = ({
                     >
                       透明网格
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => onSendToMode('i2i', activeStageAsset)}
-                      className="px-2.5 py-1 rounded-lg text-[11px] bg-indigo-500/20 hover:bg-indigo-500/35 text-indigo-200 border border-indigo-400/30 transition cursor-pointer"
-                    >
-                      发往图生图
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onSendToMode('i2v', activeStageAsset)}
-                      className="px-2.5 py-1 rounded-lg text-[11px] bg-sky-500/20 hover:bg-sky-500/35 text-sky-200 border border-sky-400/30 transition cursor-pointer"
-                    >
-                      图生视频
-                    </button>
+                    {allowedTasks.includes('i2i') && (
+                      <button
+                        type="button"
+                        onClick={() => onSendToMode('i2i', activeStageAsset)}
+                        className="px-2.5 py-1 rounded-lg text-[11px] bg-indigo-500/20 hover:bg-indigo-500/35 text-indigo-200 border border-indigo-400/30 transition cursor-pointer"
+                      >
+                        发往图生图
+                      </button>
+                    )}
+                    {allowedTasks.includes('i2v') && (
+                      <button
+                        type="button"
+                        onClick={() => onSendToMode('i2v', activeStageAsset)}
+                        className="px-2.5 py-1 rounded-lg text-[11px] bg-sky-500/20 hover:bg-sky-500/35 text-sky-200 border border-sky-400/30 transition cursor-pointer"
+                      >
+                        图生视频
+                      </button>
+                    )}
                   </>
                 )}
                 <button
@@ -702,13 +729,15 @@ export const CreationStudio: React.FC<Props> = ({
                 >
                   <Heart className={`h-3.5 w-3.5 ${activeStageAsset.favorite ? 'fill-rose-400' : ''}`} />
                 </button>
-                <a
-                  href={activeStageAsset.url}
-                  download={activeStageAsset.filename}
-                  className="px-2.5 py-1 rounded-lg text-[11px] bg-white/10 hover:bg-white/20 text-white flex items-center gap-1 transition"
-                >
-                  <Download className="h-3.5 w-3.5" /> 下载
-                </a>
+                {allowDownload && (
+                  <a
+                    href={withAccessUrl(activeStageAsset.url)}
+                    download={activeStageAsset.filename}
+                    className="px-2.5 py-1 rounded-lg text-[11px] bg-white/10 hover:bg-white/20 text-white flex items-center gap-1 transition"
+                  >
+                    <Download className="h-3.5 w-3.5" /> 下载
+                  </a>
+                )}
               </div>
             )}
           </div>
@@ -721,30 +750,48 @@ export const CreationStudio: React.FC<Props> = ({
           >
             {activeStageJob && ['queued', 'claimed', 'loading_model', 'running', 'uploading'].includes(activeStageJob.status) ? (() => {
               const loadingWorker = onlineWorkers.find((w) => w.status === 'loading')
+              const failedWorker = onlineWorkers.find((w) => w.status === 'error')
               const liveStageText =
                 activeStageJob.status === 'queued' && loadingWorker?.status_message
                   ? loadingWorker.status_message
                   : activeStageJob.stage_text
+              const livePct =
+                activeStageJob.status === 'queued' && loadingWorker?.boot_info?.progress
+                  ? Math.max(activeStageJob.progress, Math.round(loadingWorker.boot_info.progress * 0.65))
+                  : activeStageJob.progress
               return (
               <div className="max-w-md w-full px-6 text-center space-y-4">
-                <div className="mx-auto w-14 h-14 rounded-2xl bg-indigo-500/15 border border-indigo-400/30 flex items-center justify-center">
-                  <Loader2 className="h-7 w-7 text-indigo-400 animate-spin" />
+                <div className={`mx-auto w-14 h-14 rounded-2xl border flex items-center justify-center ${
+                  failedWorker && activeStageJob.status === 'queued'
+                    ? 'bg-rose-500/15 border-rose-400/35'
+                    : 'bg-indigo-500/15 border-indigo-400/30'
+                }`}>
+                  {failedWorker && activeStageJob.status === 'queued' ? (
+                    <AlertTriangle className="h-7 w-7 text-rose-400" />
+                  ) : (
+                    <Loader2 className="h-7 w-7 text-indigo-400 animate-spin" />
+                  )}
                 </div>
                 <div>
                   <div className="text-base font-semibold text-white">{liveStageText}</div>
                   <div className="text-xs text-slate-400 mt-1">
-                    模型：{activeStageJob.model_id} · 进度 <span className="tabular-nums text-sky-300">{activeStageJob.progress}%</span>
+                    模型：{activeStageJob.model_id} · 进度 <span className="tabular-nums text-sky-300">{livePct}%</span>
                   </div>
-                  {activeStageJob.status === 'queued' && loadingWorker && (
-                    <div className="text-[11px] text-sky-300/90 mt-1.5">
-                      显卡正在准备环境/加载权重，完成后将自动接单推理
+                  {activeStageJob.status === 'queued' && loadingWorker?.boot_info?.log_tail && (
+                    <div className="text-[11px] text-sky-300/90 mt-1.5 font-mono truncate">
+                      {loadingWorker.boot_info.log_tail}
+                    </div>
+                  )}
+                  {activeStageJob.status === 'queued' && failedWorker && (
+                    <div className="text-xs text-rose-300 mt-2 bg-rose-500/10 border border-rose-500/30 rounded-lg p-2">
+                      {failedWorker.boot_info?.error || failedWorker.status_message}
                     </div>
                   )}
                 </div>
                 <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden">
                   <div
                     className="h-full bg-gradient-to-r from-indigo-500 to-sky-400 transition-all duration-300"
-                    style={{ width: `${Math.max(4, activeStageJob.progress)}%` }}
+                    style={{ width: `${Math.max(4, livePct)}%` }}
                   />
                 </div>
                 <button
@@ -766,7 +813,7 @@ export const CreationStudio: React.FC<Props> = ({
               activeStageAsset.media_type === 'video' ? (
                 <video
                   key={activeStageAsset.asset_id}
-                  src={activeStageAsset.url}
+                  src={withAccessUrl(activeStageAsset.url)}
                   controls
                   autoPlay
                   loop
@@ -775,7 +822,7 @@ export const CreationStudio: React.FC<Props> = ({
               ) : (
                 <img
                   key={activeStageAsset.asset_id}
-                  src={activeStageAsset.url}
+                  src={withAccessUrl(activeStageAsset.url)}
                   alt={activeStageAsset.prompt || activeStageAsset.filename}
                   className="max-h-[560px] max-w-full object-contain rounded-lg shadow-2xl"
                 />
@@ -836,9 +883,9 @@ export const CreationStudio: React.FC<Props> = ({
                     <div className="h-24 bg-black/50 flex items-center justify-center relative overflow-hidden">
                       {j.output_url ? (
                         j.task_type === 't2v' || j.task_type === 'i2v' ? (
-                          <video src={j.output_url} muted className="w-full h-full object-cover" />
+                          <video src={withAccessUrl(j.output_url)} muted className="w-full h-full object-cover" />
                         ) : (
-                          <img src={j.output_url} alt="" className="w-full h-full object-cover" />
+                          <img src={withAccessUrl(j.output_url)} alt="" className="w-full h-full object-cover" />
                         )
                       ) : running ? (
                         <div className="flex flex-col items-center gap-1">
@@ -905,7 +952,7 @@ export const CreationStudio: React.FC<Props> = ({
                         chosen ? 'border-indigo-400 ring-2 ring-indigo-500/60' : 'border-white/10 hover:border-white/30'
                       }`}
                     >
-                      <img src={img.url} alt={img.filename} className="w-full h-full object-cover" />
+                      <img src={withAccessUrl(img.url)} alt={img.filename} className="w-full h-full object-cover" />
                       {chosen && (
                         <div className="absolute top-2 right-2 w-6 h-6 rounded-full bg-indigo-500 flex items-center justify-center text-white">
                           <Check className="h-3.5 w-3.5" />

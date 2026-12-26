@@ -1,20 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Activity,
+  AlertTriangle,
   CheckCircle2,
   Cpu,
   Image as ImageIcon,
+  KeyRound,
   Layers,
   Loader2,
+  Lock,
   Sparkles,
   XCircle,
 } from 'lucide-react'
-import { api } from './api/client'
+import { api, setActiveAccessToken } from './api/client'
 import { AdminConsole } from './components/AdminConsole'
 import { CloudGallery } from './components/CloudGallery'
 import { ComputeHub } from './components/ComputeHub'
 import { CreationStudio } from './components/CreationStudio'
 import type {
+  AccessProfile,
   AssetItem,
   BootstrapResponse,
   ColabApiStatus,
@@ -43,6 +47,9 @@ export default function App() {
   const [models, setModels] = useState<ModelSpec[]>([])
   const [modalStatus, setModalStatus] = useState<ModalStatus | null>(null)
   const [colabApiStatus, setColabApiStatus] = useState<ColabApiStatus | null>(null)
+  const [accessProfile, setAccessProfile] = useState<AccessProfile | null>(null)
+  const [accessBlockedMsg, setAccessBlockedMsg] = useState<string | null>(null)
+  const [manualAccessInput, setManualAccessInput] = useState<string>('')
   const [jobs, setJobs] = useState<JobItem[]>([])
   const [commands, setCommands] = useState<WorkerCommand[]>([])
   const [galleryItems, setGalleryItems] = useState<AssetItem[]>([])
@@ -68,33 +75,54 @@ export default function App() {
   const fetchAll = useCallback(async (isInitial = false) => {
     try {
       const [b, g] = await Promise.all([api.bootstrap(), api.listGallery({})])
+      setAccessBlockedMsg(null)
       setBoot(b)
       setWorkers(b.workers)
       setModels(b.models)
       setModalStatus(b.modal)
       setColabApiStatus(b.colab_api)
+      if (b.access_profile) {
+        setAccessProfile(b.access_profile)
+        const allowedTasks = b.access_profile.permissions?.allowed_tasks || ['t2i', 'i2i', 't2v', 'i2v']
+        if (allowedTasks.length > 0) {
+          setTaskType((prev) => (allowedTasks.includes(prev) ? prev : allowedTasks[0]))
+        }
+      }
       setJobs(b.recent_jobs)
       setCommands(b.recent_commands)
       setGalleryItems(g.items)
     } catch (err: any) {
-      if (isInitial) addToast(err?.message || '连接服务失败', 'error')
+      if (err?.status === 403 && !isAdminRoute) {
+        setAccessBlockedMsg(String(err.message || '当前工作站需要专属访问链接才能进入').replace(/^ACCESS_LINK_[A-Z_]+:\s*/, ''))
+      } else if (isInitial) {
+        addToast(err?.message || '连接服务失败', 'error')
+      }
     } finally {
       if (isInitial) setLoading(false)
     }
-  }, [addToast])
+  }, [addToast, isAdminRoute])
 
   useEffect(() => {
     fetchAll(true)
   }, [fetchAll])
 
+  const hasRunningJob = useMemo(
+    () => jobs.some((j) => ['queued', 'claimed', 'loading_model', 'running', 'uploading'].includes(j.status)),
+    [jobs],
+  )
+  const hasBootingGpu = useMemo(
+    () =>
+      workers.some((w) => w.status === 'loading') ||
+      Boolean(colabApiStatus?.booting && colabApiStatus.booting.length > 0),
+    [workers, colabApiStatus],
+  )
   const hasActiveWork = useMemo(() => {
-    const jobActive = jobs.some((j) => ['queued', 'claimed', 'loading_model', 'running', 'uploading'].includes(j.status))
     const cmdActive = commands.some((c) => ['pending', 'running'].includes(c.status))
-    const bootingActive = Boolean(colabApiStatus?.booting && colabApiStatus.booting.length > 0)
-    return jobActive || cmdActive || bootingActive
-  }, [jobs, commands, colabApiStatus])
+    return hasRunningJob || cmdActive || hasBootingGpu
+  }, [hasRunningJob, commands, hasBootingGpu])
 
   useEffect(() => {
+    if (accessBlockedMsg) return
     const interval = window.setInterval(async () => {
       try {
         const [wRes, jRes] = await Promise.all([api.getWorkers(), api.listJobs(40)])
@@ -102,6 +130,7 @@ export default function App() {
         setModels(wRes.models)
         if (wRes.modal) setModalStatus(wRes.modal)
         if (wRes.colab_api) setColabApiStatus((prev) => ({ ...(prev || {}), ...wRes.colab_api }))
+        if (wRes.access_profile) setAccessProfile(wRes.access_profile)
         setCommands(wRes.commands)
         setJobs((prev) => {
           const hadRunning = prev.some((x) => !['completed', 'failed', 'cancelled'].includes(x.status))
@@ -118,10 +147,18 @@ export default function App() {
       }
     }, hasActiveWork ? 2000 : 5000)
     return () => window.clearInterval(interval)
-  }, [hasActiveWork])
+  }, [hasActiveWork, accessBlockedMsg])
 
   const onlineWorkers = useMemo(() => workers.filter((w) => w.status !== 'offline'), [workers])
+  const liveRealWorker = useMemo(
+    () => onlineWorkers.find((w) => w.provider !== 'colab_auto' && w.provider !== 'modal' && w.status !== 'error') || null,
+    [onlineWorkers],
+  )
+  const bootingWorker = useMemo(() => onlineWorkers.find((w) => w.status === 'loading') || null, [onlineWorkers])
+  const failedWorker = useMemo(() => onlineWorkers.find((w) => w.status === 'error') || null, [onlineWorkers])
+  const standbyWorker = useMemo(() => onlineWorkers.find((w) => w.status === 'standby') || null, [onlineWorkers])
   const studioCount = useMemo(() => galleryItems.filter((a) => a.source === 'studio').length, [galleryItems])
+  const allowComputeTab = accessProfile?.permissions?.allow_compute_tab ?? true
 
   const handleSendToMode = (mode: 'i2i' | 'i2v', asset: AssetItem) => {
     setTaskType(mode)
@@ -193,11 +230,74 @@ export default function App() {
     }
   }
 
-  if (loading || !boot) {
+  if (loading) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center gap-3 text-slate-300">
         <Loader2 className="h-8 w-8 text-indigo-400 animate-spin" />
         <div className="text-sm">正在连接 Prism Studio...</div>
+      </div>
+    )
+  }
+
+  if (accessBlockedMsg && !isAdminRoute) {
+    const handleEnterToken = () => {
+      const raw = manualAccessInput.trim()
+      if (!raw) return
+      let tok = raw
+      try {
+        if (raw.includes('access=')) {
+          const parsed = new URL(raw.startsWith('http') ? raw : `http://x/${raw.replace(/^\/+/, '')}`)
+          tok = parsed.searchParams.get('access') || raw
+        }
+      } catch {
+        // ignore
+      }
+      setActiveAccessToken(tok)
+      setLoading(true)
+      fetchAll(true)
+    }
+
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4">
+        <div className="studio-glass rounded-3xl max-w-md w-full p-7 border border-white/10 text-center space-y-5">
+          <div className="mx-auto w-14 h-14 rounded-2xl bg-indigo-500/15 border border-indigo-400/35 flex items-center justify-center">
+            <Lock className="h-7 w-7 text-indigo-300" />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-lg font-bold text-white">PRISM STUDIO · 受邀专属工作站</h1>
+            <p className="text-xs text-slate-300 leading-relaxed">{accessBlockedMsg}</p>
+          </div>
+          <div className="space-y-2.5 text-left">
+            <label className="text-[11px] text-slate-400 flex items-center gap-1.5">
+              <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
+              已有专属链接或访问口令？粘贴后即可进入独立工作空间：
+            </label>
+            <input
+              type="text"
+              value={manualAccessInput}
+              onChange={(e) => setManualAccessInput(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && handleEnterToken()}
+              placeholder="粘贴完整链接或 prism_xxxx 口令"
+              className="w-full bg-black/50 border border-white/15 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-indigo-400"
+            />
+            <button
+              type="button"
+              onClick={handleEnterToken}
+              className="w-full py-2.5 rounded-xl bg-gradient-to-r from-indigo-500 to-sky-500 hover:brightness-110 text-xs font-semibold text-white cursor-pointer"
+            >
+              进入我的专属空间
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  if (!boot) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center gap-3 text-slate-300">
+        <Loader2 className="h-8 w-8 text-indigo-400 animate-spin" />
+        <div className="text-sm">正在初始化工作站...</div>
       </div>
     )
   }
@@ -276,10 +376,10 @@ export default function App() {
           {/* Center Nav Pills */}
           <nav className="flex items-center gap-1 bg-white/[0.04] p-1 rounded-xl border border-white/[0.07] shrink-0">
             {([
-              { id: 'studio', label: '创作工作台', icon: <Layers className="h-3.5 w-3.5 shrink-0" /> },
-              { id: 'gallery', label: `云端作品库 (${studioCount})`, icon: <ImageIcon className="h-3.5 w-3.5 shrink-0" /> },
-              { id: 'compute', label: '显卡与模型', icon: <Cpu className="h-3.5 w-3.5 shrink-0" /> },
-            ] as const).map((item) => (
+              { id: 'studio' as const, label: '创作工作台', icon: <Layers className="h-3.5 w-3.5 shrink-0" />, show: true },
+              { id: 'gallery' as const, label: `云端作品库 (${studioCount})`, icon: <ImageIcon className="h-3.5 w-3.5 shrink-0" />, show: true },
+              { id: 'compute' as const, label: '显卡与模型', icon: <Cpu className="h-3.5 w-3.5 shrink-0" />, show: allowComputeTab },
+            ]).filter((item) => item.show).map((item) => (
               <button
                 key={item.id}
                 type="button"
@@ -296,32 +396,61 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Right Live GPU Status */}
+          {/* Right Live GPU Status + Isolated Workspace Badge */}
           <div className="hidden lg:flex items-center gap-2 shrink-0">
+            {accessProfile?.mode === 'link' && (
+              <div className="px-2.5 py-1.5 rounded-xl bg-indigo-500/15 border border-indigo-400/30 text-[11px] text-indigo-200 whitespace-nowrap">
+                {accessProfile.label}
+                {accessProfile.max_jobs > 0 && ` · 余 ${accessProfile.jobs_remaining}/${accessProfile.max_jobs}`}
+              </div>
+            )}
+
             <button
               type="button"
-              onClick={() => setNav('compute')}
-              className={`px-3 py-1.5 rounded-xl border text-xs flex items-center gap-2 whitespace-nowrap transition cursor-pointer ${
-                onlineWorkers.length > 0
-                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200 hover:bg-emerald-500/15'
-                  : 'bg-white/[0.04] border-white/10 text-slate-400 hover:text-slate-200'
+              onClick={() => allowComputeTab && setNav('compute')}
+              className={`px-3 py-1.5 rounded-xl border text-xs flex items-center gap-2 whitespace-nowrap transition ${
+                allowComputeTab ? 'cursor-pointer' : 'cursor-default'
+              } ${
+                liveRealWorker
+                  ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200 hover:bg-emerald-500/20'
+                  : bootingWorker
+                    ? 'bg-sky-500/15 border-sky-400/40 text-sky-200 hover:bg-sky-500/20'
+                    : failedWorker
+                      ? 'bg-rose-500/15 border-rose-400/40 text-rose-200 hover:bg-rose-500/20'
+                      : standbyWorker
+                        ? 'bg-white/[0.05] border-white/15 text-slate-200 hover:bg-white/10'
+                        : 'bg-white/[0.04] border-white/10 text-slate-400'
               }`}
             >
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${
-                  onlineWorkers.length > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'
-                }`}
-              />
-              {onlineWorkers.length > 0
-                ? onlineWorkers[0].provider === 'colab_auto'
-                  ? onlineWorkers[0].status === 'loading'
-                    ? `${onlineWorkers[0].gpu_name} · 唤醒中`
-                    : `${onlineWorkers[0].gpu_name} · 自动待命`
-                  : `${onlineWorkers[0].gpu_name} · 在线`
-                : '云端算力未上线'}
+              {bootingWorker && !liveRealWorker ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400 shrink-0" />
+              ) : failedWorker && !liveRealWorker ? (
+                <AlertTriangle className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+              ) : (
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    liveRealWorker
+                      ? 'bg-emerald-400 animate-pulse'
+                      : standbyWorker
+                        ? 'bg-slate-400'
+                        : 'bg-slate-600'
+                  }`}
+                />
+              )}
+              {liveRealWorker
+                ? liveRealWorker.status === 'loading'
+                  ? `${liveRealWorker.gpu_name} · 加载模型中`
+                  : `${liveRealWorker.gpu_name} · 真卡在线`
+                : bootingWorker
+                  ? `${bootingWorker.gpu_name} · 开机中 ${bootingWorker.boot_info?.progress ?? 15}%`
+                  : failedWorker
+                    ? `${failedWorker.gpu_name} · 启动失败`
+                    : standbyWorker
+                      ? '云端算力待命 · 自动开机'
+                      : '暂无可用算力'}
             </button>
 
-            {hasActiveWork && (
+            {hasRunningJob && (
               <div className="px-2.5 py-1.5 rounded-xl bg-sky-500/15 border border-sky-400/30 text-xs text-sky-200 flex items-center gap-1.5 whitespace-nowrap">
                 <Activity className="h-3.5 w-3.5 animate-pulse shrink-0" />
                 生成中
@@ -349,6 +478,7 @@ export default function App() {
             setRefAssets={setRefAssets}
             models={models}
             workers={workers}
+            permissions={accessProfile?.permissions}
             imageResolutions={boot.image_resolutions}
             videoResolutions={boot.video_resolutions}
             jobs={jobs}
@@ -357,7 +487,7 @@ export default function App() {
             onCancelJob={handleCancelJob}
             onSendToMode={handleSendToMode}
             onToggleFavorite={handleToggleFavorite}
-            onGoCompute={() => setNav('compute')}
+            onGoCompute={() => allowComputeTab && setNav('compute')}
             onToast={addToast}
           />
         )}
@@ -365,6 +495,9 @@ export default function App() {
         {nav === 'gallery' && (
           <CloudGallery
             items={galleryItems}
+            allowDelete={accessProfile?.permissions?.allow_delete_assets ?? true}
+            allowDownload={accessProfile?.permissions?.allow_download ?? true}
+            allowedTasks={accessProfile?.permissions?.allowed_tasks ?? ['t2i', 'i2i', 't2v', 'i2v']}
             onRescan={handleRescanGallery}
             onToggleFavorite={handleToggleFavorite}
             onDelete={handleDeleteAsset}
@@ -374,7 +507,7 @@ export default function App() {
           />
         )}
 
-        {nav === 'compute' && (
+        {nav === 'compute' && allowComputeTab && (
           <ComputeHub
             workers={workers}
             models={models}

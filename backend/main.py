@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import os
+import secrets
 import threading
 import uuid
 from pathlib import Path
@@ -43,19 +45,29 @@ from .config import (
 from .db import (
     claim_next_command_for_worker,
     claim_next_job_for_worker,
+    create_access_link,
     create_command,
     create_job,
+    delete_access_link,
     delete_asset_record,
+    get_access_link_by_id,
+    get_access_link_by_token,
     get_asset,
     get_job,
+    get_setting,
     get_worker,
     init_db,
+    list_access_links,
     list_assets,
     list_commands,
     list_jobs,
     list_workers,
+    purge_workspace_records,
     remove_worker,
+    set_setting,
     toggle_asset_favorite,
+    touch_access_link_usage,
+    update_access_link,
     update_command,
     update_job,
     upsert_worker,
@@ -134,6 +146,124 @@ def _is_admin_authorized(request: Request, x_admin_pin: str | None) -> bool:
 def _require_admin_auth(request: Request, x_admin_pin: str | None) -> None:
     if not _is_admin_authorized(request, x_admin_pin):
         raise HTTPException(status_code=401, detail="需要有效的 6 位开发者 PIN 码才能执行此运维操作")
+
+
+DEFAULT_PERMISSIONS: dict[str, Any] = {
+    "allowed_tasks": ["t2i", "i2i", "t2v", "i2v"],
+    "allowed_models": [],
+    "allowed_gpus": [],
+    "allow_auto_boot": True,
+    "allow_compute_tab": True,
+    "allow_delete_assets": True,
+    "allow_download": True,
+    "max_jobs": 0,
+}
+
+
+def _resolve_access_context(
+    request: Request,
+    x_access_token: str | None = None,
+    x_admin_pin: str | None = None,
+    access_query: str | None = None,
+) -> dict[str, Any]:
+    token = (x_access_token or access_query or "").strip()
+    is_admin = _is_admin_authorized(request, x_admin_pin)
+    require_link = bool(get_setting("require_access_link", False))
+
+    if token:
+        link = get_access_link_by_token(token)
+        if not link:
+            raise HTTPException(status_code=403, detail="ACCESS_LINK_INVALID: 该专属访问链接无效或已被删除。")
+        if not link["is_active"]:
+            raise HTTPException(status_code=403, detail="ACCESS_LINK_DISABLED: 该专属访问链接已被管理员停用。")
+        if link.get("expires_at") and str(link["expires_at"]) < utc_now_iso():
+            raise HTTPException(status_code=403, detail="ACCESS_LINK_EXPIRED: 该专属访问链接已过期，请联系管理员续期。")
+        touch_access_link_usage(link["link_id"], increment_jobs=False)
+        vis = [link["workspace_id"]]
+        if link["history_mode"] == "include_legacy" and "default" not in vis:
+            vis.append("default")
+        return {
+            "mode": "link",
+            "is_admin": False,
+            "workspace_id": link["workspace_id"],
+            "visible_workspaces": vis,
+            "history_mode": link["history_mode"],
+            "permissions": link["permissions"],
+            "link": link,
+            "require_access_link": require_link,
+        }
+
+    if require_link and not is_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="ACCESS_LINK_REQUIRED: 当前工作站已开启邀请制访问，请通过管理员生成的专属链接进入。",
+        )
+
+    return {
+        "mode": "admin" if is_admin else "default",
+        "is_admin": is_admin,
+        "workspace_id": "default",
+        "visible_workspaces": ["default"],
+        "history_mode": "default",
+        "permissions": dict(DEFAULT_PERMISSIONS),
+        "link": None,
+        "require_access_link": require_link,
+    }
+
+
+def _worker_matches_gpu_allowlist(worker: dict[str, Any], allowed_gpus: list[str]) -> bool:
+    if not allowed_gpus:
+        return True
+    hay = f"{worker.get('worker_id', '')} {worker.get('gpu_name', '')} {worker.get('gpu_class', '')}".upper()
+    return any(g.upper() in hay for g in allowed_gpus)
+
+
+def _filter_workers_for_ctx(workers: list[dict[str, Any]], ctx: dict[str, Any]) -> list[dict[str, Any]]:
+    perms = ctx["permissions"]
+    allowed_gpus = [str(g).upper() for g in (perms.get("allowed_gpus") or [])]
+    allow_auto_boot = bool(perms.get("allow_auto_boot", True))
+    out: list[dict[str, Any]] = []
+    for w in workers:
+        if not _worker_matches_gpu_allowlist(w, allowed_gpus):
+            continue
+        if w.get("provider") == "colab_auto" and not allow_auto_boot and w.get("status") == "standby":
+            continue
+        out.append(w)
+    return out
+
+
+def _filter_models_for_ctx(models: list[dict[str, Any]], ctx: dict[str, Any]) -> list[dict[str, Any]]:
+    perms = ctx["permissions"]
+    allowed_tasks = set(perms.get("allowed_tasks") or ["t2i", "i2i", "t2v", "i2v"])
+    allowed_models = set(perms.get("allowed_models") or [])
+    out: list[dict[str, Any]] = []
+    for m in models:
+        if allowed_models and m["id"] not in allowed_models:
+            continue
+        matched_tasks = [t for t in m["tasks"] if t in allowed_tasks]
+        if not matched_tasks:
+            continue
+        out.append({**m, "tasks": matched_tasks})
+    return out
+
+
+def _access_profile_payload(ctx: dict[str, Any]) -> dict[str, Any]:
+    lnk = ctx.get("link")
+    perms = ctx["permissions"]
+    max_jobs = int(perms.get("max_jobs") or 0)
+    used = int(lnk["jobs_used"]) if lnk else 0
+    return {
+        "mode": ctx["mode"],
+        "label": lnk["label"] if lnk else ("开发者默认空间" if ctx["is_admin"] else "公开工作站"),
+        "workspace_id": ctx["workspace_id"],
+        "history_mode": ctx["history_mode"],
+        "permissions": perms,
+        "jobs_used": used,
+        "max_jobs": max_jobs,
+        "jobs_remaining": max(0, max_jobs - used) if max_jobs > 0 else None,
+        "expires_at": lnk.get("expires_at") if lnk else None,
+        "require_access_link": ctx["require_access_link"],
+    }
 
 
 # ---------- Request Models ----------
@@ -242,6 +372,37 @@ class ColabApiOAuthUploadRequest(BaseModel):
     scopes: list[str] = Field(default_factory=list)
 
 
+class AccessLinkPermissions(BaseModel):
+    allowed_tasks: list[str] = Field(default_factory=lambda: ["t2i", "i2i", "t2v", "i2v"])
+    allowed_models: list[str] = Field(default_factory=list)
+    allowed_gpus: list[str] = Field(default_factory=list)
+    allow_auto_boot: bool = True
+    allow_compute_tab: bool = True
+    allow_delete_assets: bool = True
+    allow_download: bool = True
+    max_jobs: int = Field(default=0, ge=0, le=100000)
+
+
+class CreateAccessLinkRequest(BaseModel):
+    label: str = Field(..., min_length=1, max_length=80)
+    history_mode: str = Field(default="isolated", pattern="^(isolated|include_legacy)$")
+    workspace_id: str | None = None
+    permissions: AccessLinkPermissions = Field(default_factory=AccessLinkPermissions)
+    expires_in_hours: int | None = Field(default=None, ge=1, le=8760)
+
+
+class UpdateAccessLinkRequest(BaseModel):
+    label: str | None = None
+    history_mode: str | None = Field(default=None, pattern="^(isolated|include_legacy)$")
+    permissions: AccessLinkPermissions | None = None
+    is_active: bool | None = None
+    expires_in_hours: int | None = Field(default=None, ge=0, le=8760)
+
+
+class AccessPolicyRequest(BaseModel):
+    require_access_link: bool
+
+
 async def _bg_start_colab_runtime(accelerator: str, preload_model: str | None = None, triggered_by: str = "client") -> None:
     try:
         await start_colab_runtime(accelerator, preload_model=preload_model, triggered_by=triggered_by)
@@ -264,11 +425,35 @@ def health() -> dict[str, Any]:
 
 
 @app.get("/api/bootstrap")
-def bootstrap(request: Request) -> dict[str, Any]:
-    workers = _all_workers()
-    online_workers = [w for w in workers if w["status"] != "offline"]
-    models = _enriched_models_current(workers)
+def bootstrap(
+    request: Request,
+    x_access_token: str | None = Header(default=None),
+    x_admin_pin: str | None = Header(default=None),
+    access: str | None = Query(default=None),
+) -> dict[str, Any]:
     local_admin = _is_localhost(request)
+    is_admin_req = _is_admin_authorized(request, x_admin_pin)
+    # Admin route /admin loads bootstrap without a client token even when private mode is on
+    referer = request.headers.get("referer") or ""
+    if "/admin" in referer and not (x_access_token or access):
+        ctx = {
+            "mode": "admin" if is_admin_req else "default",
+            "is_admin": is_admin_req,
+            "workspace_id": "default",
+            "visible_workspaces": ["default"],
+            "history_mode": "default",
+            "permissions": dict(DEFAULT_PERMISSIONS),
+            "link": None,
+            "require_access_link": bool(get_setting("require_access_link", False)),
+        }
+    else:
+        ctx = _resolve_access_context(request, x_access_token, x_admin_pin, access)
+
+    all_workers = _all_workers()
+    workers = _filter_workers_for_ctx(all_workers, ctx)
+    online_workers = [w for w in workers if w["status"] not in ("offline", "error")]
+    models = _filter_models_for_ctx(_enriched_models_current(all_workers), ctx)
+
     return {
         "studio_name": "Prism Studio · 自媒体 AI 视觉工作站",
         "drive_account": DRIVE_ACCOUNT_EMAIL if local_admin else "云端存储空间",
@@ -276,6 +461,7 @@ def bootstrap(request: Request) -> dict[str, Any]:
         "output_dir": str(STUDIO_OUTPUTS_DIR) if local_admin else "",
         "public_url": get_public_url(),
         "is_local_admin": local_admin,
+        "access_profile": _access_profile_payload(ctx),
         "modal": get_modal_status_summary(),
         "colab_api": get_colab_api_summary(include_admin_details=local_admin),
         "workers": workers,
@@ -285,25 +471,47 @@ def bootstrap(request: Request) -> dict[str, Any]:
         "image_resolutions": IMAGE_RESOLUTIONS,
         "video_resolutions": VIDEO_RESOLUTIONS,
         "presets": MEDIA_PRESETS,
-        "recent_jobs": list_jobs(limit=30),
-        "recent_commands": list_commands(limit=20),
+        "recent_jobs": list_jobs(limit=30, workspace_ids=ctx["visible_workspaces"]),
+        "recent_commands": list_commands(limit=20) if (is_admin_req or "/admin" in referer) else [],
     }
 
 
 @app.get("/api/workers")
-def api_list_workers() -> dict[str, Any]:
-    workers = _all_workers()
+def api_list_workers(
+    request: Request,
+    x_access_token: str | None = Header(default=None),
+    x_admin_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    referer = request.headers.get("referer") or ""
+    if "/admin" in referer and not x_access_token:
+        all_workers = _all_workers()
+        return {
+            "workers": all_workers,
+            "models": _enriched_models_current(all_workers),
+            "modal": get_modal_status_summary(),
+            "colab_api": get_colab_api_summary(include_admin_details=_is_admin_authorized(request, x_admin_pin)),
+            "commands": list_commands(limit=20),
+        }
+    ctx = _resolve_access_context(request, x_access_token, x_admin_pin)
+    all_workers = _all_workers()
+    workers = _filter_workers_for_ctx(all_workers, ctx)
     return {
         "workers": workers,
-        "models": _enriched_models_current(workers),
+        "models": _filter_models_for_ctx(_enriched_models_current(all_workers), ctx),
         "modal": get_modal_status_summary(),
         "colab_api": get_colab_api_summary(include_admin_details=False),
-        "commands": list_commands(limit=20),
+        "access_profile": _access_profile_payload(ctx),
+        "commands": [],
     }
 
 
 @app.delete("/api/workers/{worker_id}")
-def api_delete_worker(worker_id: str) -> dict[str, Any]:
+def api_delete_worker(
+    worker_id: str,
+    request: Request,
+    x_admin_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _require_admin_auth(request, x_admin_pin)
     if is_modal_worker_id(worker_id) or is_colab_auto_worker_id(worker_id):
         raise HTTPException(status_code=400, detail="弹性显卡档位请在管理后台取消勾选启用")
     ok = remove_worker(worker_id)
@@ -317,8 +525,23 @@ async def api_send_worker_command(
     worker_id: str,
     req: WorkerCommandCreateRequest,
     background_tasks: BackgroundTasks,
+    request: Request,
+    x_access_token: str | None = Header(default=None),
+    x_admin_pin: str | None = Header(default=None),
 ) -> dict[str, Any]:
+    ctx = _resolve_access_context(request, x_access_token, x_admin_pin)
+    perms = ctx["permissions"]
+    if not perms.get("allow_compute_tab", True):
+        raise HTTPException(status_code=403, detail="当前访问链接无权操作显卡与模型切换")
+    allowed_gpus = perms.get("allowed_gpus") or []
+    if allowed_gpus and not any(g.upper() in worker_id.upper() for g in allowed_gpus):
+        target_w = next((w for w in _all_workers() if w["worker_id"] == worker_id), None)
+        if not target_w or not _worker_matches_gpu_allowlist(target_w, allowed_gpus):
+            raise HTTPException(status_code=403, detail="当前访问链接无权使用该显卡档位")
+
     if is_colab_auto_worker_id(worker_id):
+        if not perms.get("allow_auto_boot", True):
+            raise HTTPException(status_code=403, detail="当前访问链接未开放自动开机权限，请等待管理员手动开机")
         if req.action == "load_model":
             if not req.model_id or req.model_id not in MODEL_MAP:
                 raise HTTPException(status_code=400, detail="无效的模型 ID")
@@ -400,18 +623,48 @@ def api_admin_modal_download(req: ModalDownloadRequest, background_tasks: Backgr
 
 
 @app.post("/api/assets/upload")
-async def api_upload_asset(file: UploadFile = File(...)) -> dict[str, Any]:
+async def api_upload_asset(
+    request: Request,
+    file: UploadFile = File(...),
+    x_access_token: str | None = Header(default=None),
+    x_admin_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    ctx = _resolve_access_context(request, x_access_token, x_admin_pin)
     content = await file.read()
     if not content:
         raise HTTPException(status_code=400, detail="上传文件为空")
     if len(content) > 30 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="参考图单张不能超过 30 MB")
-    asset = save_uploaded_reference(file.filename or "ref.png", content, file.content_type)
+    asset = save_uploaded_reference(
+        file.filename or "ref.png",
+        content,
+        file.content_type,
+        workspace_id=ctx["workspace_id"],
+    )
     return {"asset": asset}
 
 
 @app.post("/api/jobs")
-async def api_create_job(req: CreateJobRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
+async def api_create_job(
+    req: CreateJobRequest,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    x_access_token: str | None = Header(default=None),
+    x_admin_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    ctx = _resolve_access_context(request, x_access_token, x_admin_pin)
+    perms = ctx["permissions"]
+    lnk = ctx.get("link")
+
+    if req.task_type not in (perms.get("allowed_tasks") or ["t2i", "i2i", "t2v", "i2v"]):
+        raise HTTPException(status_code=403, detail=f"当前访问链接未开放 {req.task_type.upper()} 创作模式")
+    allowed_models = perms.get("allowed_models") or []
+    if allowed_models and req.model_id not in allowed_models:
+        raise HTTPException(status_code=403, detail="当前访问链接未开放该模型权限")
+    max_jobs = int(perms.get("max_jobs") or 0)
+    if lnk and max_jobs > 0 and int(lnk["jobs_used"]) >= max_jobs:
+        raise HTTPException(status_code=403, detail=f"当前专属链接生成次数已达上限（{max_jobs} 次），请联系管理员扩容")
+
     if req.model_id not in MODEL_MAP:
         raise HTTPException(status_code=400, detail=f"未知模型：{req.model_id}")
     model = MODEL_MAP[req.model_id]
@@ -422,25 +675,42 @@ async def api_create_job(req: CreateJobRequest, background_tasks: BackgroundTask
         )
     if req.task_type in ("i2i", "i2v") and not req.input_asset_ids:
         raise HTTPException(status_code=400, detail="图生图 / 图生视频模式必须先上传或选择至少 1 张参考图")
+    # Ensure referenced input assets belong to caller's allowed workspaces
+    for aid in req.input_asset_ids:
+        ref_a = get_asset(aid)
+        if not ref_a or ref_a.get("workspace_id", "default") not in ctx["visible_workspaces"]:
+            raise HTTPException(status_code=403, detail="无权引用不属于当前空间的参考图")
 
-    workers = _all_workers()
+    workers = _filter_workers_for_ctx(_all_workers(), ctx)
     online_workers = [w for w in workers if w["status"] != "offline"]
+    allow_auto_boot = bool(perms.get("allow_auto_boot", True))
+    allowed_gpus = [str(g).upper() for g in (perms.get("allowed_gpus") or [])]
 
     chosen_modal_wid: str | None = None
     chosen_colab_acc: str | None = None
     if req.target_worker_id:
         chosen = next((w for w in online_workers if w["worker_id"] == req.target_worker_id), None)
         if not chosen and not req.allow_demo_fallback:
-            raise HTTPException(status_code=409, detail="你指定的显卡节点当前离线，请重新选择")
+            raise HTTPException(status_code=409, detail="你指定的显卡节点当前离线或不在本链接允许范围内，请重新选择")
         if chosen and chosen["provider"] == "modal":
             chosen_modal_wid = chosen["worker_id"]
         elif chosen and chosen["provider"] == "colab_auto":
+            if not allow_auto_boot:
+                raise HTTPException(status_code=403, detail="当前访问链接未开放自动开机权限，请等待管理员开启显卡")
             chosen_colab_acc = pick_best_colab_accelerator(req.model_id, chosen["worker_id"])
     else:
         # Prefer already-running live GPU workers; else wake Colab API GPU; else route to Modal Serverless
-        live_gpu = [w for w in online_workers if w["provider"] not in ("modal", "colab_auto")]
+        live_gpu = [w for w in online_workers if w["provider"] not in ("modal", "colab_auto") and w["status"] != "error"]
         if not live_gpu:
-            chosen_colab_acc = pick_best_colab_accelerator(req.model_id, None)
+            if allow_auto_boot:
+                cand_acc = pick_best_colab_accelerator(req.model_id, None)
+                if cand_acc and (not allowed_gpus or cand_acc in allowed_gpus):
+                    chosen_colab_acc = cand_acc
+                elif allowed_gpus:
+                    for ag in allowed_gpus:
+                        if any(w["worker_id"] == f"colab-auto-{ag}" for w in online_workers):
+                            chosen_colab_acc = ag
+                            break
             if not chosen_colab_acc:
                 chosen_modal_wid = pick_best_modal_worker(req.model_id, req.params or {})
 
@@ -467,7 +737,6 @@ async def api_create_job(req: CreateJobRequest, background_tasks: BackgroundTask
     if "seed" not in params or params["seed"] in (None, "", -1):
         params["seed"] = int.from_bytes(os.urandom(3), "big") % 2_147_483_647
 
-    # When auto-booting a Colab API GPU, leave target_worker_id=None so the freshly registered worker claims it immediately
     effective_target = (
         chosen_modal_wid
         if chosen_modal_wid
@@ -477,6 +746,7 @@ async def api_create_job(req: CreateJobRequest, background_tasks: BackgroundTask
     job = create_job(
         {
             "job_id": job_id,
+            "workspace_id": ctx["workspace_id"],
             "task_type": req.task_type,
             "model_id": req.model_id,
             "target_worker_id": effective_target,
@@ -489,7 +759,7 @@ async def api_create_job(req: CreateJobRequest, background_tasks: BackgroundTask
             "stage_text": (
                 "[DEMO 演示模式] 准备生成占位样张"
                 if is_demo
-                else f"正在自动唤醒云端显卡 ({chosen_colab_acc}) 并部署推理环境，首次开机约需 2–4 分钟..."
+                else f"步骤 1/4 · 正在自动唤醒云端显卡 ({chosen_colab_acc}) 并部署推理环境..."
                 if chosen_colab_acc
                 else f"正在唤醒云端弹性显卡 ({MODAL_GPU_CATALOG[chosen_modal_wid]['gpu_name']})"
                 if chosen_modal_wid
@@ -498,6 +768,8 @@ async def api_create_job(req: CreateJobRequest, background_tasks: BackgroundTask
             "is_demo": is_demo,
         }
     )
+    if lnk:
+        touch_access_link_usage(lnk["link_id"], increment_jobs=True)
 
     touch_colab_activity(None)
     if is_demo:
@@ -511,22 +783,43 @@ async def api_create_job(req: CreateJobRequest, background_tasks: BackgroundTask
 
 
 @app.get("/api/jobs")
-def api_list_jobs(limit: int = Query(default=40, ge=1, le=200)) -> dict[str, Any]:
-    return {"jobs": list_jobs(limit=limit)}
+def api_list_jobs(
+    request: Request,
+    limit: int = Query(default=40, ge=1, le=200),
+    x_access_token: str | None = Header(default=None),
+    x_admin_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    referer = request.headers.get("referer") or ""
+    if "/admin" in referer and not x_access_token:
+        return {"jobs": list_jobs(limit=limit, workspace_ids=["default"])}
+    ctx = _resolve_access_context(request, x_access_token, x_admin_pin)
+    return {"jobs": list_jobs(limit=limit, workspace_ids=ctx["visible_workspaces"])}
 
 
 @app.get("/api/jobs/{job_id}")
-def api_get_job(job_id: str) -> dict[str, Any]:
+def api_get_job(
+    job_id: str,
+    request: Request,
+    x_access_token: str | None = Header(default=None),
+    x_admin_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    ctx = _resolve_access_context(request, x_access_token, x_admin_pin)
     job = get_job(job_id)
-    if not job:
+    if not job or job.get("workspace_id", "default") not in ctx["visible_workspaces"]:
         raise HTTPException(status_code=404, detail="Job not found")
     return {"job": job}
 
 
 @app.post("/api/jobs/{job_id}/cancel")
-def api_cancel_job(job_id: str) -> dict[str, Any]:
+def api_cancel_job(
+    job_id: str,
+    request: Request,
+    x_access_token: str | None = Header(default=None),
+    x_admin_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    ctx = _resolve_access_context(request, x_access_token, x_admin_pin)
     job = get_job(job_id)
-    if not job:
+    if not job or job.get("workspace_id", "default") not in ctx["visible_workspaces"]:
         raise HTTPException(status_code=404, detail="Job not found")
     if job["status"] in ("completed", "failed", "cancelled"):
         return {"job": job}
@@ -541,41 +834,71 @@ def api_cancel_job(job_id: str) -> dict[str, Any]:
 
 @app.get("/api/gallery")
 def api_gallery(
+    request: Request,
     media_type: str = "all",
     task_type: str = "all",
     source: str = "all",
     favorite_only: bool = False,
     q: str = "",
+    x_access_token: str | None = Header(default=None),
+    x_admin_pin: str | None = Header(default=None),
 ) -> dict[str, Any]:
+    referer = request.headers.get("referer") or ""
+    if "/admin" in referer and not x_access_token:
+        vis = ["default"]
+    else:
+        ctx = _resolve_access_context(request, x_access_token, x_admin_pin)
+        vis = ctx["visible_workspaces"]
     items = list_assets(
         media_type=media_type,
         task_type=task_type,
         source=source,
         favorite_only=favorite_only,
         query=q.strip() or None,
+        workspace_ids=vis,
     )
     return {"items": items, "storage": get_drive_storage_summary()}
 
 
 @app.post("/api/gallery/rescan")
-def api_gallery_rescan() -> dict[str, Any]:
+def api_gallery_rescan(
+    request: Request,
+    x_access_token: str | None = Header(default=None),
+    x_admin_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _resolve_access_context(request, x_access_token, x_admin_pin)
     res = scan_drive_gallery()
     return {"ok": True, **res}
 
 
 @app.post("/api/gallery/{asset_id}/favorite")
-def api_toggle_favorite(asset_id: str) -> dict[str, Any]:
-    asset = toggle_asset_favorite(asset_id)
-    if not asset:
+def api_toggle_favorite(
+    asset_id: str,
+    request: Request,
+    x_access_token: str | None = Header(default=None),
+    x_admin_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    ctx = _resolve_access_context(request, x_access_token, x_admin_pin)
+    existing = get_asset(asset_id)
+    if not existing or existing.get("workspace_id", "default") not in ctx["visible_workspaces"]:
         raise HTTPException(status_code=404, detail="Asset not found")
+    asset = toggle_asset_favorite(asset_id)
     return {"asset": asset}
 
 
 @app.delete("/api/gallery/{asset_id}")
-def api_delete_asset(asset_id: str) -> dict[str, Any]:
+def api_delete_asset(
+    asset_id: str,
+    request: Request,
+    x_access_token: str | None = Header(default=None),
+    x_admin_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    ctx = _resolve_access_context(request, x_access_token, x_admin_pin)
+    if not ctx["permissions"].get("allow_delete_assets", True):
+        raise HTTPException(status_code=403, detail="当前访问链接未开放删除作品权限")
     asset = get_asset(asset_id)
-    if not asset:
-        raise HTTPException(status_code=404, detail="Asset not found")
+    if not asset or asset.get("workspace_id", "default") != ctx["workspace_id"]:
+        raise HTTPException(status_code=403, detail="只能删除当前专属空间内自己生成的作品")
     if asset["source"] == "legacy_drive":
         raise HTTPException(status_code=403, detail="历史云盘原目录作品为只读保护，不允许在工作站内删除")
     fp = Path(asset["local_path"])
@@ -595,10 +918,20 @@ def api_delete_asset(asset_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/media/{asset_id}")
-def api_serve_media(asset_id: str, request: Request):
+def api_serve_media(
+    asset_id: str,
+    request: Request,
+    access: str | None = Query(default=None),
+    x_access_token: str | None = Header(default=None),
+    x_admin_pin: str | None = Header(default=None),
+):
     asset = get_asset(asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="Asset not found")
+    if not _is_admin_authorized(request, x_admin_pin):
+        ctx = _resolve_access_context(request, x_access_token, x_admin_pin, access)
+        if asset.get("workspace_id", "default") not in ctx["visible_workspaces"]:
+            raise HTTPException(status_code=403, detail="无权访问该隔离空间的媒体文件")
     fp = Path(asset["local_path"])
     if not fp.exists():
         raise HTTPException(status_code=404, detail="云盘文件尚未同步到本机或已被移动")
@@ -730,6 +1063,161 @@ async def api_admin_colab_api_oauth(
     save_oauth_creds(req.model_dump())
     await sync_colab_api_state()
     return {"ok": True, "colab_api": get_colab_api_summary(include_admin_details=True)}
+
+
+# ---------- Developer Multi-Tenant Access Links & Isolation Endpoints ----------
+def _share_base_url(request: Request) -> str:
+    return (get_public_url() or str(request.base_url)).rstrip("/")
+
+
+@app.get("/api/admin/access-links")
+def api_admin_list_access_links(
+    request: Request,
+    x_admin_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _require_admin_auth(request, x_admin_pin)
+    base = _share_base_url(request)
+    links = list_access_links()
+    for lnk in links:
+        lnk["share_url"] = f"{base}/?access={lnk['token']}"
+    return {
+        "ok": True,
+        "require_access_link": bool(get_setting("require_access_link", False)),
+        "base_url": base,
+        "links": links,
+    }
+
+
+@app.post("/api/admin/access-policy")
+def api_admin_update_access_policy(
+    req: AccessPolicyRequest,
+    request: Request,
+    x_admin_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _require_admin_auth(request, x_admin_pin)
+    set_setting("require_access_link", bool(req.require_access_link))
+    return {"ok": True, "require_access_link": bool(req.require_access_link)}
+
+
+@app.post("/api/admin/access-links")
+def api_admin_create_access_link(
+    req: CreateAccessLinkRequest,
+    request: Request,
+    x_admin_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _require_admin_auth(request, x_admin_pin)
+    link_id = f"lnk_{uuid.uuid4().hex[:10]}"
+    token = f"prism_{secrets.token_urlsafe(18)}"
+    ws_id = (req.workspace_id or "").strip() or f"ws_{uuid.uuid4().hex[:10]}"
+    expires_at = None
+    if req.expires_in_hours:
+        expires_at = (
+            dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=int(req.expires_in_hours))
+        ).isoformat(timespec="seconds")
+    link = create_access_link(
+        {
+            "link_id": link_id,
+            "token": token,
+            "label": req.label.strip(),
+            "workspace_id": ws_id,
+            "history_mode": req.history_mode,
+            "permissions": req.permissions.model_dump(),
+            "expires_at": expires_at,
+        }
+    )
+    base = _share_base_url(request)
+    link["share_url"] = f"{base}/?access={link['token']}"
+    link["asset_count"] = 0
+    link["job_count"] = 0
+    return {"ok": True, "link": link}
+
+
+@app.patch("/api/admin/access-links/{link_id}")
+def api_admin_update_access_link(
+    link_id: str,
+    req: UpdateAccessLinkRequest,
+    request: Request,
+    x_admin_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _require_admin_auth(request, x_admin_pin)
+    existing = get_access_link_by_id(link_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="找不到该专属链接")
+    fields: dict[str, Any] = {}
+    if req.label is not None:
+        fields["label"] = req.label.strip()
+    if req.history_mode is not None:
+        fields["history_mode"] = req.history_mode
+    if req.permissions is not None:
+        fields["permissions"] = req.permissions.model_dump()
+    if req.is_active is not None:
+        fields["is_active"] = req.is_active
+    if req.expires_in_hours is not None:
+        fields["expires_at"] = (
+            None
+            if req.expires_in_hours == 0
+            else (
+                dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=int(req.expires_in_hours))
+            ).isoformat(timespec="seconds")
+        )
+    updated = update_access_link(link_id, **fields)
+    base = _share_base_url(request)
+    if updated:
+        updated["share_url"] = f"{base}/?access={updated['token']}"
+    return {"ok": True, "link": updated}
+
+
+@app.post("/api/admin/access-links/{link_id}/purge")
+def api_admin_purge_link_workspace(
+    link_id: str,
+    request: Request,
+    x_admin_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _require_admin_auth(request, x_admin_pin)
+    lnk = get_access_link_by_id(link_id)
+    if not lnk:
+        raise HTTPException(status_code=404, detail="找不到该专属链接")
+    if lnk["workspace_id"] == "default":
+        raise HTTPException(status_code=400, detail="不允许从子链接直接清空默认主空间")
+    paths = purge_workspace_records(lnk["workspace_id"])
+    for p_str in paths:
+        fp = Path(p_str)
+        if fp.exists():
+            try:
+                fp.unlink()
+            except OSError:
+                pass
+        sc = fp.with_suffix(fp.suffix + ".meta.json")
+        if sc.exists():
+            try:
+                sc.unlink()
+            except OSError:
+                pass
+    return {"ok": True, "deleted_files": len(paths)}
+
+
+@app.delete("/api/admin/access-links/{link_id}")
+def api_admin_delete_access_link(
+    link_id: str,
+    request: Request,
+    purge_data: bool = Query(default=False),
+    x_admin_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _require_admin_auth(request, x_admin_pin)
+    lnk = get_access_link_by_id(link_id)
+    if not lnk:
+        raise HTTPException(status_code=404, detail="找不到该专属链接")
+    if purge_data and lnk["workspace_id"] != "default":
+        paths = purge_workspace_records(lnk["workspace_id"])
+        for p_str in paths:
+            fp = Path(p_str)
+            if fp.exists():
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
+    delete_access_link(link_id)
+    return {"ok": True}
 
 
 @app.get("/api/admin/colab-connect")

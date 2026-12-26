@@ -44,7 +44,12 @@ def probe_media_dimensions(path: Path, media_type: str) -> tuple[int | None, int
         return None, None
 
 
-def save_uploaded_reference(filename: str, content: bytes, content_type: str | None = None) -> dict[str, Any]:
+def save_uploaded_reference(
+    filename: str,
+    content: bytes,
+    content_type: str | None = None,
+    workspace_id: str = "default",
+) -> dict[str, Any]:
     STUDIO_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     ext = Path(filename or "upload.png").suffix.lower()
     if ext not in IMAGE_EXTS:
@@ -59,6 +64,7 @@ def save_uploaded_reference(filename: str, content: bytes, content_type: str | N
         {
             "asset_id": asset_id,
             "job_id": None,
+            "workspace_id": workspace_id or "default",
             "media_type": "image",
             "source": "upload",
             "task_type": "reference",
@@ -114,6 +120,7 @@ def save_studio_output(
     record = {
         "asset_id": asset_id,
         "job_id": job["job_id"],
+        "workspace_id": job.get("workspace_id") or "default",
         "media_type": media_type,
         "source": "studio",
         "task_type": job["task_type"],
@@ -173,6 +180,7 @@ def scan_drive_gallery() -> dict[str, int]:
                 {
                     "asset_id": aid,
                     "job_id": meta.get("job_id"),
+                    "workspace_id": meta.get("workspace_id") or "default",
                     "media_type": media_type,
                     "source": "studio",
                     "task_type": meta.get("task_type") or ("t2v" if media_type == "video" else "t2i"),

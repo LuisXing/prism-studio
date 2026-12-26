@@ -1,32 +1,41 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import {
+  AlertTriangle,
   ArrowLeft,
   Cloud,
   Copy,
   Cpu,
   Download,
+  Eraser,
   FileText,
   FolderSync,
   HardDrive,
   KeyRound,
   Layers,
+  Link2,
   Loader2,
+  Lock,
   Play,
+  Plus,
   PowerOff,
   RefreshCw,
   Save,
   Shield,
   Terminal,
+  Trash2,
+  Users,
   Zap,
 } from 'lucide-react'
 import { api } from '../api/client'
 import type {
+  AccessLinkItem,
   AssetItem,
   ColabApiStatus,
   ColabConnectInfo,
   ModalStatus,
   ModelSpec,
   StorageSummary,
+  TaskType,
   WorkerCommand,
   WorkerNode,
 } from '../types'
@@ -78,6 +87,22 @@ export const AdminConsole: React.FC<Props> = ({
   const [defaultAccel, setDefaultAccel] = useState<string>(colabApiStatus.default_accelerator || 'L4')
   const [quant8Bit, setQuant8Bit] = useState<boolean>(colabApiStatus.quantize_8bit)
 
+  // Developer multi-tenant isolated access links state
+  const [accessLinks, setAccessLinks] = useState<AccessLinkItem[]>([])
+  const [requireAccessLink, setRequireAccessLink] = useState<boolean>(false)
+  const [newLinkLabel, setNewLinkLabel] = useState<string>('')
+  const [newHistoryMode, setNewHistoryMode] = useState<'isolated' | 'include_legacy'>('isolated')
+  const [newAllowedTasks, setNewAllowedTasks] = useState<TaskType[]>(['t2i', 'i2i', 't2v', 'i2v'])
+  const [newAllowedGpus, setNewAllowedGpus] = useState<string[]>([])
+  const [newAllowedModels, setNewAllowedModels] = useState<string[]>([])
+  const [newAllowAutoBoot, setNewAllowAutoBoot] = useState<boolean>(true)
+  const [newAllowComputeTab, setNewAllowComputeTab] = useState<boolean>(true)
+  const [newAllowDelete, setNewAllowDelete] = useState<boolean>(true)
+  const [newAllowDownload, setNewAllowDownload] = useState<boolean>(true)
+  const [newMaxJobs, setNewMaxJobs] = useState<number>(0)
+  const [newExpireHours, setNewExpireHours] = useState<number>(0)
+  const [creatingLink, setCreatingLink] = useState<boolean>(false)
+
   // Collapsible secondary sections
   const [showModalSection, setShowModalSection] = useState(false)
   const [showColabBackup, setShowColabBackup] = useState(false)
@@ -103,9 +128,25 @@ export const AdminConsole: React.FC<Props> = ({
     [],
   )
 
+  const fetchAccessLinks = useCallback(async (pin?: string) => {
+    try {
+      const res = await api.listAccessLinks(pin || undefined)
+      setAccessLinks(res.links || [])
+      setRequireAccessLink(Boolean(res.require_access_link))
+    } catch {
+      // ignore if locked
+    }
+  }, [])
+
   useEffect(() => {
     fetchColabAdminState(adminPin || undefined)
   }, [fetchColabAdminState, adminPin])
+
+  useEffect(() => {
+    if (adminAuthorized) {
+      fetchAccessLinks(adminPin || undefined)
+    }
+  }, [adminAuthorized, adminPin, fetchAccessLinks])
 
   useEffect(() => {
     const hasBooting = (colabApi.booting?.length || 0) > 0 || (colabApi.active_runtimes?.length || 0) > 0
@@ -235,6 +276,112 @@ export const AdminConsole: React.FC<Props> = ({
       setBootLogModal({ runtimeName, text: res.log || '(暂无日志输出)' })
     } catch (err: any) {
       onToast(err?.message || '获取日志失败', 'error')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  // Multi-tenant isolated link handlers
+  const handleToggleGlobalPrivate = async () => {
+    setBusyAction('policy:require_link')
+    try {
+      const next = !requireAccessLink
+      await api.updateAccessPolicy(next, adminPin || undefined)
+      setRequireAccessLink(next)
+      onToast(
+        next ? '已开启全站邀请制：未持专属链接的用户无法进入首页 /' : '已关闭全站邀请制：默认首页可公开进入',
+        'success',
+      )
+    } catch (err: any) {
+      onToast(err?.message || '更新访问策略失败', 'error')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const toggleArrItem = <T,>(arr: T[], item: T, setter: (v: T[]) => void) => {
+    setter(arr.includes(item) ? arr.filter((x) => x !== item) : [...arr, item])
+  }
+
+  const handleCreateAccessLink = async () => {
+    if (!newLinkLabel.trim()) {
+      onToast('请填写客户/链接备注名称（例如：客户A-小红书）', 'error')
+      return
+    }
+    if (newAllowedTasks.length === 0) {
+      onToast('请至少勾选一种允许的创作模式', 'error')
+      return
+    }
+    setCreatingLink(true)
+    try {
+      const res = await api.createAccessLink(
+        {
+          label: newLinkLabel.trim(),
+          history_mode: newHistoryMode,
+          permissions: {
+            allowed_tasks: newAllowedTasks,
+            allowed_models: newAllowedModels,
+            allowed_gpus: newAllowedGpus,
+            allow_auto_boot: newAllowAutoBoot,
+            allow_compute_tab: newAllowComputeTab,
+            allow_delete_assets: newAllowDelete,
+            allow_download: newAllowDownload,
+            max_jobs: Math.max(0, Number(newMaxJobs) || 0),
+          },
+          expires_in_hours: newExpireHours > 0 ? newExpireHours : null,
+        },
+        adminPin || undefined,
+      )
+      setAccessLinks((prev) => [res.link, ...prev])
+      setNewLinkLabel('')
+      navigator.clipboard?.writeText(res.link.share_url).catch(() => {})
+      onToast(`专属隔离链接已生成并复制到剪贴板：${res.link.label}`, 'success')
+    } catch (err: any) {
+      onToast(err?.message || '生成链接失败', 'error')
+    } finally {
+      setCreatingLink(false)
+    }
+  }
+
+  const handleToggleLinkActive = async (lnk: AccessLinkItem) => {
+    setBusyAction(`lnk:toggle:${lnk.link_id}`)
+    try {
+      const res = await api.updateAccessLink(lnk.link_id, { is_active: !lnk.is_active }, adminPin || undefined)
+      setAccessLinks((prev) => prev.map((x) => (x.link_id === lnk.link_id ? { ...x, ...res.link } : x)))
+      onToast(res.link.is_active ? `已恢复链接：${lnk.label}` : `已停用链接：${lnk.label}`, 'info')
+    } catch (err: any) {
+      onToast(err?.message || '操作失败', 'error')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handlePurgeLinkData = async (lnk: AccessLinkItem) => {
+    if (!window.confirm(`确认清空「${lnk.label}」隔离空间内的全部生图记录和输出文件？此操作不可恢复。`)) return
+    setBusyAction(`lnk:purge:${lnk.link_id}`)
+    try {
+      const res = await api.purgeAccessLinkData(lnk.link_id, adminPin || undefined)
+      await fetchAccessLinks(adminPin || undefined)
+      onToast(`已清空「${lnk.label}」隔离空间（删除 ${res.deleted_files} 个文件）`, 'success')
+    } catch (err: any) {
+      onToast(err?.message || '清空失败', 'error')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleDeleteLink = async (lnk: AccessLinkItem) => {
+    const purge = window.confirm(
+      `确认删除专属链接「${lnk.label}」？\n点「确定」删除链接并保留/或清理其空间（如需同步清空作品请先点清空按钮）。`,
+    )
+    if (!purge) return
+    setBusyAction(`lnk:del:${lnk.link_id}`)
+    try {
+      await api.deleteAccessLink(lnk.link_id, false, adminPin || undefined)
+      setAccessLinks((prev) => prev.filter((x) => x.link_id !== lnk.link_id))
+      onToast(`已删除链接：${lnk.label}`, 'info')
+    } catch (err: any) {
+      onToast(err?.message || '删除失败', 'error')
     } finally {
       setBusyAction(null)
     }
@@ -448,25 +595,52 @@ export const AdminConsole: React.FC<Props> = ({
             </div>
           ) : (
             <>
-              {/* Booting Progress Banners */}
+              {/* Booting Progress Banners + Persisted Failures */}
               {(colabApi.booting?.length || 0) > 0 && (
                 <div className="space-y-2">
                   {colabApi.booting.map((b) => (
                     <div
                       key={b.accelerator}
-                      className="rounded-xl bg-sky-500/10 border border-sky-400/35 px-4 py-3 flex items-center justify-between gap-3"
+                      className="rounded-xl bg-sky-500/10 border border-sky-400/35 px-4 py-3 space-y-2"
                     >
-                      <div className="flex items-center gap-2.5 text-xs text-sky-100">
-                        <Loader2 className="h-4 w-4 animate-spin text-sky-400 shrink-0" />
-                        <span>
-                          <strong>{b.accelerator}</strong> 开机引导中：{b.stage}
-                        </span>
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5 text-xs text-sky-100">
+                          <Loader2 className="h-4 w-4 animate-spin text-sky-400 shrink-0" />
+                          <span>
+                            <strong>{b.accelerator}</strong>：{b.stage}
+                          </span>
+                        </div>
+                        <span className="text-xs font-semibold text-sky-300 tabular-nums">{b.progress}%</span>
                       </div>
-                      <span className="text-xs font-semibold text-sky-300 tabular-nums">{b.progress}%</span>
+                      <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-r from-indigo-500 via-sky-400 to-emerald-400 transition-all duration-300"
+                          style={{ width: `${Math.max(8, b.progress)}%` }}
+                        />
+                      </div>
+                      {b.log_tail && (
+                        <div className="text-[11px] text-slate-400 font-mono truncate">远端日志：{b.log_tail}</div>
+                      )}
                     </div>
                   ))}
                 </div>
               )}
+
+              {colabApi.boot_status &&
+                Object.entries(colabApi.boot_status)
+                  .filter(([acc, st]) => st?.state === 'failed' && st?.error && !colabApi.booting.some((b) => b.accelerator === acc))
+                  .map(([acc, st]) => (
+                    <div
+                      key={`fail-${acc}`}
+                      className="rounded-xl bg-rose-500/10 border border-rose-500/35 px-4 py-3 flex items-start gap-2.5 text-xs text-rose-200"
+                    >
+                      <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
+                      <div>
+                        <strong>{acc} 上次开机失败：</strong>
+                        {st.error}
+                      </div>
+                    </div>
+                  ))}
 
               {/* Eligible GPU Specs: One-click Start & Client Exposure */}
               <div className="space-y-2.5">
@@ -664,6 +838,336 @@ export const AdminConsole: React.FC<Props> = ({
             </>
           )}
         </section>
+
+        {/* 2. DEVELOPER MULTI-TENANT ISOLATED ACCESS LINKS */}
+        {adminAuthorized && (
+          <section className="studio-glass rounded-2xl p-5 border border-violet-400/30 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Users className="h-5 w-5 text-violet-400" />
+                <div>
+                  <div className="text-sm font-semibold text-white flex items-center gap-2">
+                    开发者专属隔离链接 · 客户权限与记录隔离中心
+                    <span
+                      className={`text-[10px] px-2 py-0.5 rounded-full border font-medium ${
+                        requireAccessLink
+                          ? 'bg-violet-500/20 text-violet-200 border-violet-400/40'
+                          : 'bg-white/5 text-slate-300 border-white/10'
+                      }`}
+                    >
+                      {requireAccessLink ? '🔒 全站邀请制（仅专属链接可进）' : '🌐 默认首页公开 + 专属链接隔离并行'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    为每个客户/团队生成独立链接（<code className="text-slate-300">/?access=...</code>），细粒度控制可用显卡、创作模式、自动开机、配额次数，以及是否可见此前历史记录，实现严格用户数据隔离。
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={busyAction === 'policy:require_link'}
+                onClick={handleToggleGlobalPrivate}
+                className={`px-3.5 py-2 rounded-xl border text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
+                  requireAccessLink
+                    ? 'bg-violet-500/25 hover:bg-violet-500/35 border-violet-400/45 text-violet-100'
+                    : 'bg-white/5 hover:bg-white/10 border-white/15 text-slate-200'
+                }`}
+              >
+                <Lock className="h-3.5 w-3.5" />
+                {requireAccessLink ? '关闭全站邀请门禁' : '开启全站邀请门禁（禁止无链接访问）'}
+              </button>
+            </div>
+
+            {/* New Link Builder */}
+            <div className="rounded-xl bg-[#0b0f19] border border-white/[0.08] p-4 space-y-4">
+              <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                <Link2 className="h-4 w-4 text-violet-400" /> 生成新的专属隔离链接
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">客户 / 链接备注名（必填）</label>
+                  <input
+                    type="text"
+                    value={newLinkLabel}
+                    onChange={(e) => setNewLinkLabel(e.target.value)}
+                    placeholder="例如：小红书客户-A / 朋友试用"
+                    className="w-full bg-black/50 border border-white/15 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-violet-400"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">历史记录与数据隔离策略</label>
+                  <select
+                    value={newHistoryMode}
+                    onChange={(e) => setNewHistoryMode(e.target.value as 'isolated' | 'include_legacy')}
+                    className="w-full bg-black/50 border border-white/15 rounded-xl px-3 py-2 text-xs text-white"
+                  >
+                    <option value="isolated">全新隔离空白空间（推荐 · 看不到任何历史记录）</option>
+                    <option value="include_legacy">可见默认主空间此前记录（共享主空间历史）</option>
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">生成次数上限（0=不限）</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={10000}
+                      value={newMaxJobs}
+                      onChange={(e) => setNewMaxJobs(Number(e.target.value))}
+                      className="w-full bg-black/50 border border-white/15 rounded-xl px-3 py-2 text-xs text-white tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">有效期</label>
+                    <select
+                      value={newExpireHours}
+                      onChange={(e) => setNewExpireHours(Number(e.target.value))}
+                      className="w-full bg-black/50 border border-white/15 rounded-xl px-2.5 py-2 text-xs text-white"
+                    >
+                      <option value={0}>永久有效</option>
+                      <option value={24}>24 小时</option>
+                      <option value={72}>3 天</option>
+                      <option value={168}>7 天</option>
+                      <option value={720}>30 天</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* Tasks & GPUs Permissions */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                <div className="space-y-1.5">
+                  <div className="text-[11px] text-slate-400">允许使用的创作模式：</div>
+                  <div className="flex flex-wrap gap-2">
+                    {([
+                      { id: 't2i' as const, label: '文生图 T2I' },
+                      { id: 'i2i' as const, label: '图生图 I2I' },
+                      { id: 't2v' as const, label: '文生视频 T2V' },
+                      { id: 'i2v' as const, label: '图生视频 I2V' },
+                    ]).map((t) => {
+                      const on = newAllowedTasks.includes(t.id)
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => toggleArrItem(newAllowedTasks, t.id, setNewAllowedTasks)}
+                          className={`px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer ${
+                            on
+                              ? 'bg-violet-500/25 border-violet-400/50 text-violet-100'
+                              : 'bg-white/5 border-white/10 text-slate-400'
+                          }`}
+                        >
+                          {on ? '✓ ' : ''}
+                          {t.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="text-[11px] text-slate-400">限制可用显卡（不勾选 = 全部已开放显卡，如仅勾 L4 可控预算）：</div>
+                  <div className="flex flex-wrap gap-2">
+                    {['L4', 'A100', 'G4', 'T4'].map((g) => {
+                      const on = newAllowedGpus.includes(g)
+                      return (
+                        <button
+                          key={g}
+                          type="button"
+                          onClick={() => toggleArrItem(newAllowedGpus, g, setNewAllowedGpus)}
+                          className={`px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer ${
+                            on
+                              ? 'bg-sky-500/25 border-sky-400/50 text-sky-100'
+                              : 'bg-white/5 border-white/10 text-slate-400'
+                          }`}
+                        >
+                          {on ? '✓ 仅限 ' : ''}
+                          {g}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Models & Toggles */}
+              <div className="space-y-2 text-xs">
+                <div className="text-[11px] text-slate-400">限制可用模型（不勾选 = 全部模型）：</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {models.map((m) => {
+                    const on = newAllowedModels.includes(m.id)
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => toggleArrItem(newAllowedModels, m.id, setNewAllowedModels)}
+                        className={`px-2 py-1 rounded-lg border text-[11px] cursor-pointer ${
+                          on
+                            ? 'bg-indigo-500/25 border-indigo-400/50 text-indigo-100'
+                            : 'bg-white/5 border-white/10 text-slate-400'
+                        }`}
+                      >
+                        {on ? '✓ ' : ''}
+                        {m.short_name}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-white/[0.06]">
+                <div className="flex flex-wrap items-center gap-4 text-xs text-slate-300">
+                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={newAllowAutoBoot}
+                      onChange={(e) => setNewAllowAutoBoot(e.target.checked)}
+                      className="accent-violet-500"
+                    />
+                    允许按需自动开机
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={newAllowComputeTab}
+                      onChange={(e) => setNewAllowComputeTab(e.target.checked)}
+                      className="accent-violet-500"
+                    />
+                    允许看「显卡与模型」页
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={newAllowDownload}
+                      onChange={(e) => setNewAllowDownload(e.target.checked)}
+                      className="accent-violet-500"
+                    />
+                    允许下载成品
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={newAllowDelete}
+                      onChange={(e) => setNewAllowDelete(e.target.checked)}
+                      className="accent-violet-500"
+                    />
+                    允许删除作品
+                  </label>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={creatingLink}
+                  onClick={handleCreateAccessLink}
+                  className="px-4 py-2 rounded-xl bg-gradient-to-r from-violet-500 to-indigo-500 hover:brightness-110 disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
+                >
+                  {creatingLink ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+                  生成并复制专属隔离链接
+                </button>
+              </div>
+            </div>
+
+            {/* Existing Access Links List */}
+            <div className="space-y-2.5">
+              <div className="text-xs font-medium text-slate-300">
+                已生成的专属访问链接（{accessLinks.length} 条）：
+              </div>
+              {accessLinks.length === 0 ? (
+                <div className="rounded-xl bg-black/25 border border-white/[0.06] px-4 py-4 text-xs text-slate-400">
+                  暂无专属链接。在上方填写客户备注名并点击生成，发给客户即可实现完全隔离的独立创作空间。
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {accessLinks.map((lnk) => (
+                    <div
+                      key={lnk.link_id}
+                      className={`rounded-xl p-3.5 border flex flex-col lg:flex-row lg:items-center justify-between gap-3 ${
+                        lnk.is_active
+                          ? 'bg-[#0c111e] border-white/[0.09]'
+                          : 'bg-black/30 border-white/[0.05] opacity-65'
+                      }`}
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="font-semibold text-white">{lnk.label}</span>
+                          <span
+                            className={`text-[10px] px-2 py-0.5 rounded-full border ${
+                              lnk.is_active
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
+                                : 'bg-rose-500/15 text-rose-300 border-rose-400/35'
+                            }`}
+                          >
+                            {lnk.is_active ? '启用中' : '已停用'}
+                          </span>
+                          <span
+                            className={`text-[10px] px-2 py-0.5 rounded-full border ${
+                              lnk.history_mode === 'isolated'
+                                ? 'bg-violet-500/15 text-violet-200 border-violet-400/35'
+                                : 'bg-amber-500/15 text-amber-200 border-amber-400/35'
+                            }`}
+                          >
+                            {lnk.history_mode === 'isolated' ? '完全隔离新空间' : '可见默认空间历史'}
+                          </span>
+                          <span className="text-[11px] text-slate-400 tabular-nums">
+                            已生成 {lnk.jobs_used}
+                            {lnk.permissions.max_jobs > 0 ? ` / ${lnk.permissions.max_jobs} 次` : ' 次（不限）'} · 作品 {lnk.asset_count ?? 0} 件
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-400 flex flex-wrap gap-x-3 gap-y-0.5">
+                          <span>模式：{lnk.permissions.allowed_tasks.map((t) => t.toUpperCase()).join('/')}</span>
+                          <span>显卡：{lnk.permissions.allowed_gpus.length > 0 ? lnk.permissions.allowed_gpus.join('/') : '不限'}</span>
+                          <span>自动开机：{lnk.permissions.allow_auto_boot ? '允许' : '禁止'}</span>
+                          <span>有效期：{lnk.expires_at ? lnk.expires_at.replace('T', ' ').slice(0, 16) + ' UTC' : '永久'}</span>
+                        </div>
+                        <div className="text-[11px] font-mono text-indigo-300/90 truncate">{lnk.share_url}</div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => copyText(lnk.share_url, `「${lnk.label}」专属链接`)}
+                          className="px-2.5 py-1.5 rounded-lg bg-indigo-500/25 hover:bg-indigo-500/40 text-xs text-indigo-100 border border-indigo-400/35 flex items-center gap-1 cursor-pointer"
+                        >
+                          <Copy className="h-3.5 w-3.5" /> 复制链接
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAction === `lnk:toggle:${lnk.link_id}`}
+                          onClick={() => handleToggleLinkActive(lnk)}
+                          className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs text-slate-200 border border-white/10 cursor-pointer"
+                        >
+                          {lnk.is_active ? '停用' : '恢复'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAction === `lnk:purge:${lnk.link_id}`}
+                          onClick={() => handlePurgeLinkData(lnk)}
+                          className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-xs text-amber-200 border border-amber-400/30 flex items-center gap-1 cursor-pointer"
+                          title="清空该客户隔离空间内的所有记录与作品"
+                        >
+                          <Eraser className="h-3.5 w-3.5" /> 清空记录
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAction === `lnk:del:${lnk.link_id}`}
+                          onClick={() => handleDeleteLink(lnk)}
+                          className="p-1.5 rounded-lg bg-white/5 hover:bg-rose-500/25 text-slate-400 hover:text-rose-200 border border-white/10 cursor-pointer"
+                          title="删除链接"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
 
         {/* Live Registered Real GPU Workers */}
         {liveRealWorkers.length > 0 && (

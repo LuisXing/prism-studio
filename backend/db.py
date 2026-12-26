@@ -113,11 +113,38 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS access_links (
+                link_id TEXT PRIMARY KEY,
+                token TEXT UNIQUE NOT NULL,
+                label TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                history_mode TEXT NOT NULL DEFAULT 'isolated',
+                permissions_json TEXT NOT NULL DEFAULT '{}',
+                jobs_used INTEGER NOT NULL DEFAULT 0,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                expires_at TEXT,
+                created_at TEXT NOT NULL,
+                last_used_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS studio_settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
             CREATE INDEX IF NOT EXISTS idx_assets_created ON assets(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_commands_worker ON worker_commands(worker_id, status);
+            CREATE INDEX IF NOT EXISTS idx_links_token ON access_links(token);
             """
         )
+        # Non-destructive column migrations for multi-tenant workspace isolation
+        for tbl in ("jobs", "assets"):
+            cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+            if "workspace_id" not in cols:
+                conn.execute(f"ALTER TABLE {tbl} ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'default'")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_ws ON jobs(workspace_id, created_at DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_ws ON assets(workspace_id, created_at DESC)")
 
 
 def _row_to_worker(row: sqlite3.Row, active_cmd_msg: str | None = None) -> dict[str, Any]:
@@ -156,6 +183,7 @@ def _row_to_asset(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "asset_id": row["asset_id"],
         "job_id": row["job_id"],
+        "workspace_id": row["workspace_id"] if "workspace_id" in row.keys() else "default",
         "media_type": row["media_type"],
         "source": row["source"],
         "task_type": row["task_type"],
@@ -180,6 +208,7 @@ def _row_to_asset(row: sqlite3.Row) -> dict[str, Any]:
 def _row_to_job(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "job_id": row["job_id"],
+        "workspace_id": row["workspace_id"] if "workspace_id" in row.keys() else "default",
         "task_type": row["task_type"],
         "model_id": row["model_id"],
         "target_worker_id": row["target_worker_id"],
@@ -305,14 +334,15 @@ def insert_asset(asset: dict[str, Any]) -> dict[str, Any]:
         conn.execute(
             """
             INSERT OR REPLACE INTO assets (
-                asset_id, job_id, media_type, source, task_type, model_id, prompt,
+                asset_id, job_id, workspace_id, media_type, source, task_type, model_id, prompt,
                 params_json, filename, local_path, drive_path, mime_type,
                 file_size, width, height, duration_sec, favorite, is_demo, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 asset["asset_id"],
                 asset.get("job_id"),
+                asset.get("workspace_id") or "default",
                 asset["media_type"],
                 asset.get("source") or "studio",
                 asset.get("task_type"),
@@ -355,12 +385,19 @@ def list_assets(
     favorite_only: bool = False,
     query: str | None = None,
     limit: int = 120,
+    workspace_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     clauses: list[str] = ["source != 'upload'"]
     params: list[Any] = []
     if source and source != "all":
         clauses = ["source = ?"]
         params.append(source)
+    if workspace_ids is not None:
+        if not workspace_ids:
+            return []
+        placeholders = ",".join("?" for _ in workspace_ids)
+        clauses.append(f"workspace_id IN ({placeholders})")
+        params.extend(workspace_ids)
     if media_type and media_type != "all":
         clauses.append("media_type = ?")
         params.append(media_type)
@@ -405,13 +442,14 @@ def create_job(job: dict[str, Any]) -> dict[str, Any]:
         conn.execute(
             """
             INSERT INTO jobs (
-                job_id, task_type, model_id, target_worker_id, assigned_worker_id,
+                job_id, workspace_id, task_type, model_id, target_worker_id, assigned_worker_id,
                 prompt, negative_prompt, params_json, input_asset_ids_json,
                 status, progress, stage_text, is_demo, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job["job_id"],
+                job.get("workspace_id") or "default",
                 job["task_type"],
                 job["model_id"],
                 job.get("target_worker_id"),
@@ -437,9 +475,18 @@ def get_job(job_id: str) -> dict[str, Any] | None:
         return _row_to_job(row) if row else None
 
 
-def list_jobs(limit: int = 50) -> list[dict[str, Any]]:
+def list_jobs(limit: int = 50, workspace_ids: list[str] | None = None) -> list[dict[str, Any]]:
     with get_conn() as conn:
-        rows = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        if workspace_ids is not None:
+            if not workspace_ids:
+                return []
+            placeholders = ",".join("?" for _ in workspace_ids)
+            rows = conn.execute(
+                f"SELECT * FROM jobs WHERE workspace_id IN ({placeholders}) ORDER BY created_at DESC LIMIT ?",
+                (*workspace_ids, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
         return [_row_to_job(r) for r in rows]
 
 
@@ -563,3 +610,154 @@ def list_commands(limit: int = 30) -> list[dict[str, Any]]:
     with get_conn() as conn:
         rows = conn.execute("SELECT * FROM worker_commands ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
         return [_row_to_command(r) for r in rows]
+
+
+# ---------- Multi-Tenant Isolated Access Links & Settings ----------
+def get_setting(key: str, default: Any = None) -> Any:
+    with get_conn() as conn:
+        row = conn.execute("SELECT value_json FROM studio_settings WHERE key = ?", (key,)).fetchone()
+        if not row:
+            return default
+        try:
+            return json.loads(row["value_json"])
+        except Exception:
+            return default
+
+
+def set_setting(key: str, value: Any) -> Any:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO studio_settings (key, value_json) VALUES (?, ?)",
+            (key, json.dumps(value, ensure_ascii=False)),
+        )
+    return value
+
+
+def _row_to_access_link(row: sqlite3.Row) -> dict[str, Any]:
+    perms = json.loads(row["permissions_json"] or "{}")
+    return {
+        "link_id": row["link_id"],
+        "token": row["token"],
+        "label": row["label"],
+        "workspace_id": row["workspace_id"],
+        "history_mode": row["history_mode"],
+        "permissions": {
+            "allowed_tasks": perms.get("allowed_tasks") or ["t2i", "i2i", "t2v", "i2v"],
+            "allowed_models": perms.get("allowed_models") or [],
+            "allowed_gpus": perms.get("allowed_gpus") or [],
+            "allow_auto_boot": bool(perms.get("allow_auto_boot", True)),
+            "allow_compute_tab": bool(perms.get("allow_compute_tab", True)),
+            "allow_delete_assets": bool(perms.get("allow_delete_assets", True)),
+            "allow_download": bool(perms.get("allow_download", True)),
+            "max_jobs": int(perms.get("max_jobs") or 0),
+        },
+        "jobs_used": int(row["jobs_used"] or 0),
+        "is_active": bool(row["is_active"]),
+        "expires_at": row["expires_at"],
+        "created_at": row["created_at"],
+        "last_used_at": row["last_used_at"],
+    }
+
+
+def create_access_link(data: dict[str, Any]) -> dict[str, Any]:
+    now = utc_now_iso()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO access_links (
+                link_id, token, label, workspace_id, history_mode,
+                permissions_json, jobs_used, is_active, expires_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?)
+            """,
+            (
+                data["link_id"],
+                data["token"],
+                data["label"],
+                data["workspace_id"],
+                data.get("history_mode") or "isolated",
+                json.dumps(data.get("permissions") or {}, ensure_ascii=False),
+                data.get("expires_at"),
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM access_links WHERE link_id = ?", (data["link_id"],)).fetchone()
+        return _row_to_access_link(row)
+
+
+def list_access_links() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM access_links ORDER BY created_at DESC").fetchall()
+        links = [_row_to_access_link(r) for r in rows]
+        for lnk in links:
+            ws = lnk["workspace_id"]
+            lnk["asset_count"] = conn.execute(
+                "SELECT COUNT(*) FROM assets WHERE workspace_id = ? AND source != 'upload'", (ws,)
+            ).fetchone()[0]
+            lnk["job_count"] = conn.execute(
+                "SELECT COUNT(*) FROM jobs WHERE workspace_id = ?", (ws,)
+            ).fetchone()[0]
+        return links
+
+
+def get_access_link_by_token(token: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM access_links WHERE token = ?", (token,)).fetchone()
+        return _row_to_access_link(row) if row else None
+
+
+def get_access_link_by_id(link_id: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM access_links WHERE link_id = ?", (link_id,)).fetchone()
+        return _row_to_access_link(row) if row else None
+
+
+def update_access_link(link_id: str, **fields: Any) -> dict[str, Any] | None:
+    updates: dict[str, Any] = {}
+    if "label" in fields and fields["label"] is not None:
+        updates["label"] = fields["label"]
+    if "history_mode" in fields and fields["history_mode"] is not None:
+        updates["history_mode"] = fields["history_mode"]
+    if "permissions" in fields and fields["permissions"] is not None:
+        updates["permissions_json"] = json.dumps(fields["permissions"], ensure_ascii=False)
+    if "is_active" in fields and fields["is_active"] is not None:
+        updates["is_active"] = 1 if fields["is_active"] else 0
+    if "expires_at" in fields:
+        updates["expires_at"] = fields["expires_at"]
+    if not updates:
+        return get_access_link_by_id(link_id)
+    set_sql = ", ".join(f"{k} = ?" for k in updates)
+    with get_conn() as conn:
+        conn.execute(f"UPDATE access_links SET {set_sql} WHERE link_id = ?", (*updates.values(), link_id))
+        row = conn.execute("SELECT * FROM access_links WHERE link_id = ?", (link_id,)).fetchone()
+        return _row_to_access_link(row) if row else None
+
+
+def touch_access_link_usage(link_id: str, increment_jobs: bool = False) -> None:
+    now = utc_now_iso()
+    with get_conn() as conn:
+        if increment_jobs:
+            conn.execute(
+                "UPDATE access_links SET jobs_used = jobs_used + 1, last_used_at = ? WHERE link_id = ?",
+                (now, link_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE access_links SET last_used_at = ? WHERE link_id = ?",
+                (now, link_id),
+            )
+
+
+def delete_access_link(link_id: str) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM access_links WHERE link_id = ?", (link_id,))
+        return cur.rowcount > 0
+
+
+def purge_workspace_records(workspace_id: str) -> list[str]:
+    """Delete all jobs & assets for one isolated workspace and return local file paths to unlink."""
+    with get_conn() as conn:
+        rows = conn.execute("SELECT local_path FROM assets WHERE workspace_id = ?", (workspace_id,)).fetchall()
+        paths = [r["local_path"] for r in rows if r["local_path"]]
+        conn.execute("DELETE FROM jobs WHERE workspace_id = ?", (workspace_id,))
+        conn.execute("DELETE FROM assets WHERE workspace_id = ?", (workspace_id,))
+        return paths
