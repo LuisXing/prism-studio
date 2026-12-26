@@ -1,0 +1,5 @@
+{
+  "host_ip": "YOUR_SERVER_IP",
+  "user": "prism-studio-admin",
+  "ssh_key": "~/.ssh/your_ssh_key"
+}

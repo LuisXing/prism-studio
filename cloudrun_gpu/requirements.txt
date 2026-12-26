@@ -1,0 +1,14 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.9.0
+huggingface_hub>=1.0.0
+transformers>=5.17.0
+accelerate>=1.1.0
+safetensors>=0.8.0
+bitsandbytes>=0.45.0
+pillow>=10.4.0
+imageio[ffmpeg]>=2.35.0
+ftfy
+sentencepiece
+protobuf
+git+https://github.com/huggingface/diffusers.git

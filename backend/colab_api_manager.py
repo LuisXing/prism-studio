@@ -1,0 +1,1057 @@
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import os
+import ssl
+import time
+import urllib.parse
+import uuid
+from pathlib import Path
+from typing import Any
+
+import httpx
+import websockets
+
+from .config import RUNTIME_DATA_DIR, WORKER_TOKEN, get_public_url
+from .db import list_jobs, list_workers, remove_worker, update_job, utc_now_iso
+
+COLAB_API_BASE = "https://colaboratory.googleapis.com/v1beta"
+COLAB_V1_BASE = "https://colaboratory.googleapis.com/v1"
+DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
+OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+PROXY_HEADER = "X-Colab-Runtime-Proxy-Token"
+
+COLAB_OAUTH_PATH = RUNTIME_DATA_DIR / "colab_oauth.json"
+COLAB_API_STATE_PATH = RUNTIME_DATA_DIR / "colab_api_state.json"
+
+# Friendly hardware metadata for client & admin presentation
+ACCEL_META: dict[str, dict[str, Any]] = {
+    "T4": {
+        "gpu_name": "NVIDIA T4 · 16GB",
+        "gpu_class": "t4-16",
+        "vram_total_mb": 16384,
+        "ram_total_mb": 13312,
+        "est_cu_hr": 1.1,
+        "supported_tasks": ["t2i", "i2i", "t2v"],
+        "tier_label": "轻量省算力（视频 1.3B / FLUX）",
+    },
+    "L4": {
+        "gpu_name": "NVIDIA L4 · 24GB",
+        "gpu_class": "l4-24",
+        "vram_total_mb": 24576,
+        "ram_total_mb": 54272,
+        "est_cu_hr": 4.8,
+        "supported_tasks": ["t2i", "i2i", "t2v", "i2v"],
+        "tier_label": "高性价比主力（8-bit 整卡跑 Qwen 2.1）",
+    },
+    "G4": {
+        "gpu_name": "NVIDIA G4 · 24GB+",
+        "gpu_class": "g4-24",
+        "vram_total_mb": 24576,
+        "ram_total_mb": 54272,
+        "est_cu_hr": 5.5,
+        "supported_tasks": ["t2i", "i2i", "t2v", "i2v"],
+        "tier_label": "新一代主力显卡",
+    },
+    "A100": {
+        "gpu_name": "NVIDIA A100 · 40GB",
+        "gpu_class": "a100-40",
+        "vram_total_mb": 40960,
+        "ram_total_mb": 85504,
+        "est_cu_hr": 7.0,
+        "supported_tasks": ["t2i", "i2i", "t2v", "i2v"],
+        "tier_label": "旗舰高速卡（极速 2K / 14B 视频）",
+    },
+    "H100": {
+        "gpu_name": "NVIDIA H100 · 80GB",
+        "gpu_class": "h100-80",
+        "vram_total_mb": 81920,
+        "ram_total_mb": 170000,
+        "est_cu_hr": 13.0,
+        "supported_tasks": ["t2i", "i2i", "t2v", "i2v"],
+        "tier_label": "顶配算力卡（整卡 BF16 / 旗舰视频）",
+    },
+}
+
+DEFAULT_STATE: dict[str, Any] = {
+    "auto_boot_enabled": True,
+    "idle_shutdown_minutes": 15,
+    "default_accelerator": "L4",
+    "quantize_8bit": True,
+    "enabled_accelerators": ["L4", "A100"],
+    "subscription_tier": "",
+    "eligible_specs": [],
+    "drive_models": [],
+    "active_runtimes": [],
+    "runtime_worker_map": {},  # runtime_name -> {worker_id, accelerator, started_at, last_activity_ts, kernel_id, boot_state, boot_message}
+    "last_synced_at": None,
+    "last_error": None,
+}
+
+# In-memory token & boot coordination (single-process uvicorn)
+_ACCESS_TOKEN_CACHE: dict[str, Any] = {"token": None, "expires_at": 0.0}
+_BOOT_LOCK = asyncio.Lock()
+_BOOTING_ACCELS: dict[str, dict[str, Any]] = {}  # accelerator -> {stage, progress, started_at, runtime_name, error}
+
+
+def _default_control_plane_url() -> str:
+    env_url = (os.environ.get("PRISM_PUBLIC_URL") or "").strip().rstrip("/")
+    if env_url.startswith("http"):
+        return env_url
+    pub = get_public_url()
+    if pub:
+        return pub.rstrip("/")
+    return "http://127.0.0.1:8787"
+
+
+def load_oauth_creds() -> dict[str, Any] | None:
+    if not COLAB_OAUTH_PATH.exists():
+        return None
+    try:
+        data = json.loads(COLAB_OAUTH_PATH.read_text(encoding="utf-8"))
+        if data.get("client_id") and data.get("client_secret") and data.get("refresh_token"):
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def save_oauth_creds(data: dict[str, Any]) -> None:
+    COLAB_OAUTH_PATH.parent.mkdir(parents=True, exist_ok=True)
+    COLAB_OAUTH_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        os.chmod(COLAB_OAUTH_PATH, 0o600)
+    except OSError:
+        pass
+    _ACCESS_TOKEN_CACHE["token"] = None
+    _ACCESS_TOKEN_CACHE["expires_at"] = 0.0
+
+
+def load_colab_api_state() -> dict[str, Any]:
+    state = dict(DEFAULT_STATE)
+    if COLAB_API_STATE_PATH.exists():
+        try:
+            saved = json.loads(COLAB_API_STATE_PATH.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                state.update(saved)
+        except Exception:
+            pass
+    return state
+
+
+def save_colab_api_state(patch: dict[str, Any]) -> dict[str, Any]:
+    state = load_colab_api_state()
+    state.update(patch)
+    COLAB_API_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    COLAB_API_STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    return state
+
+
+def is_colab_auto_worker_id(worker_id: str | None) -> bool:
+    return bool(worker_id and worker_id.startswith("colab-auto-"))
+
+
+def accel_from_auto_worker_id(worker_id: str) -> str:
+    return worker_id.removeprefix("colab-auto-").upper()
+
+
+async def get_fresh_access_token(force_refresh: bool = False) -> str:
+    now = time.time()
+    if (
+        not force_refresh
+        and _ACCESS_TOKEN_CACHE.get("token")
+        and float(_ACCESS_TOKEN_CACHE.get("expires_at") or 0) > now + 90
+    ):
+        return str(_ACCESS_TOKEN_CACHE["token"])
+
+    creds = load_oauth_creds()
+    if not creds:
+        raise RuntimeError("尚未完成 Google Colab API OAuth 授权，请先运行一键授权脚本。")
+
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.post(
+            OAUTH_TOKEN_URL,
+            data={
+                "client_id": creds["client_id"],
+                "client_secret": creds["client_secret"],
+                "refresh_token": creds["refresh_token"],
+                "grant_type": "refresh_token",
+            },
+        )
+        if resp.status_code != 200:
+            detail = resp.text[:300]
+            if "invalid_grant" in detail:
+                raise RuntimeError(
+                    "Google OAuth 授权令牌已过期或被撤销（Testing 模式测试令牌 7 天失效），请重新双击「一键授权Colab_API.cmd」刷新。"
+                )
+            raise RuntimeError(f"刷新 Google OAuth Token 失败 ({resp.status_code}): {detail}")
+        tok_data = resp.json()
+        access_token = tok_data["access_token"]
+        expires_in = int(tok_data.get("expires_in") or 3600)
+        _ACCESS_TOKEN_CACHE["token"] = access_token
+        _ACCESS_TOKEN_CACHE["expires_at"] = now + expires_in
+        return access_token
+
+
+async def _colab_request(
+    method: str,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | None = None,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    token = await get_fresh_access_token()
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.request(
+            method,
+            url,
+            params=params,
+            json=json_body,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        if resp.status_code == 401:
+            token = await get_fresh_access_token(force_refresh=True)
+            resp = await client.request(
+                method,
+                url,
+                params=params,
+                json=json_body,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Colab API {method} {url} 失败 ({resp.status_code}): {resp.text[:400]}")
+        if not resp.text.strip():
+            return {}
+        return resp.json()
+
+
+async def _scan_drive_weights_via_api(access_token: str) -> list[str]:
+    """Check MyDrive/AI_models/weights via Google Drive REST API to see ready model folders."""
+    from .catalog import MODEL_CATALOG
+
+    headers = {"Authorization": f"Bearer {access_token}"}
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            async def _find_folder(name: str, parent_id: str) -> str | None:
+                q = f"name = '{name}' and '{parent_id}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+                r = await client.get(
+                    f"{DRIVE_API_BASE}/files",
+                    params={"q": q, "fields": "files(id,name)", "pageSize": 5},
+                    headers=headers,
+                )
+                if r.status_code != 200:
+                    return None
+                files = r.json().get("files") or []
+                return files[0]["id"] if files else None
+
+            ai_models_id = await _find_folder("AI_models", "root")
+            if not ai_models_id:
+                return []
+            weights_id = await _find_folder("weights", ai_models_id)
+            if not weights_id:
+                return []
+
+            r = await client.get(
+                f"{DRIVE_API_BASE}/files",
+                params={
+                    "q": f"'{weights_id}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+                    "fields": "files(id,name)",
+                    "pageSize": 100,
+                },
+                headers=headers,
+            )
+            if r.status_code != 200:
+                return []
+            folder_names = {f["name"] for f in (r.json().get("files") or [])}
+            ready: list[str] = []
+            for m in MODEL_CATALOG:
+                if m["local_dir_name"] in folder_names:
+                    extra = m.get("extra_dir_name")
+                    if not extra or extra in folder_names:
+                        ready.append(m["id"])
+            return ready
+    except Exception:
+        return []
+
+
+def _dedupe_gpu_specs(raw_specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse standard/highmem specs per GPU accelerator, preferring HIGHMEM when eligible."""
+    by_accel: dict[str, dict[str, Any]] = {}
+    for item in raw_specs:
+        if not item.get("eligible"):
+            continue
+        key = item.get("key") or {}
+        if key.get("variant") != "VARIANT_GPU":
+            continue
+        acc = str(key.get("accelerator") or "").upper()
+        if not acc or acc == "NONE":
+            continue
+        existing = by_accel.get(acc)
+        if existing is None or key.get("shape") == "SHAPE_HIGHMEM":
+            meta = ACCEL_META.get(
+                acc,
+                {
+                    "gpu_name": f"NVIDIA {acc}",
+                    "gpu_class": acc.lower(),
+                    "vram_total_mb": 24576,
+                    "ram_total_mb": 54272,
+                    "est_cu_hr": 5.0,
+                    "supported_tasks": ["t2i", "i2i", "t2v", "i2v"],
+                    "tier_label": f"Colab {acc} GPU",
+                },
+            )
+            by_accel[acc] = {
+                "accelerator": acc,
+                "key": key,
+                "eligible": True,
+                **meta,
+            }
+    order = {"L4": 0, "A100": 1, "G4": 2, "H100": 3, "T4": 4}
+    return sorted(by_accel.values(), key=lambda x: (order.get(x["accelerator"], 99), x["accelerator"]))
+
+
+async def sync_colab_api_state() -> dict[str, Any]:
+    """Query Colab API v1beta for subscription, eligible GPU specs, active runtimes, and Drive weights."""
+    creds = load_oauth_creds()
+    if not creds:
+        return save_colab_api_state({"last_error": None, "active_runtimes": []})
+
+    try:
+        sub_res, specs_res, rt_res = await asyncio.gather(
+            _colab_request("GET", f"{COLAB_API_BASE}/subscription"),
+            _colab_request("GET", f"{COLAB_API_BASE}/runtimespecs"),
+            _colab_request("GET", f"{COLAB_API_BASE}/runtimes"),
+        )
+        eligible_gpus = _dedupe_gpu_specs(specs_res.get("runtimeSpecs") or [])
+        runtimes_raw = rt_res.get("runtimes") or []
+
+        # Strip sensitive proxy tokens before storing in state file
+        clean_runtimes: list[dict[str, Any]] = []
+        active_names: set[str] = set()
+        for rt in runtimes_raw:
+            rname = rt.get("name") or ""
+            active_names.add(rname)
+            spec = rt.get("runtimeSpec") or {}
+            conn = rt.get("connectionInfo") or {}
+            clean_runtimes.append(
+                {
+                    "name": rname,
+                    "runtime_id": rname.split("/")[-1] if rname else "",
+                    "variant": spec.get("variant"),
+                    "accelerator": str(spec.get("accelerator") or "NONE").upper(),
+                    "shape": spec.get("shape"),
+                    "expire_time": conn.get("expireTime"),
+                    "has_connection": bool(conn.get("url") and conn.get("token")),
+                }
+            )
+
+        # Clean up stale entries from runtime_worker_map
+        cur = load_colab_api_state()
+        rmap = {
+            k: v for k, v in (cur.get("runtime_worker_map") or {}).items() if k in active_names
+        }
+        # Ensure enabled_accelerators contains valid eligible GPUs on first sync
+        eligible_accels = [g["accelerator"] for g in eligible_gpus]
+        enabled = [a for a in (cur.get("enabled_accelerators") or []) if a in eligible_accels]
+        if not enabled and eligible_accels:
+            enabled = [a for a in ("L4", "A100") if a in eligible_accels] or [eligible_accels[0]]
+
+        default_acc = cur.get("default_accelerator") or "L4"
+        if eligible_accels and default_acc not in eligible_accels:
+            default_acc = "L4" if "L4" in eligible_accels else eligible_accels[0]
+
+        drive_models = cur.get("drive_models") or []
+        try:
+            tok = await get_fresh_access_token()
+            scanned = await _scan_drive_weights_via_api(tok)
+            if scanned:
+                drive_models = scanned
+        except Exception:
+            pass
+
+        return save_colab_api_state(
+            {
+                "subscription_tier": sub_res.get("tier") or "",
+                "eligible_specs": eligible_gpus,
+                "enabled_accelerators": enabled,
+                "default_accelerator": default_acc,
+                "active_runtimes": clean_runtimes,
+                "runtime_worker_map": rmap,
+                "drive_models": drive_models,
+                "last_synced_at": utc_now_iso(),
+                "last_error": None,
+            }
+        )
+    except Exception as exc:
+        return save_colab_api_state({"last_error": str(exc), "last_synced_at": utc_now_iso()})
+
+
+def get_colab_api_summary(include_admin_details: bool = False) -> dict[str, Any]:
+    creds = load_oauth_creds()
+    state = load_colab_api_state()
+    configured = creds is not None
+
+    booting_list = [
+        {
+            "accelerator": acc,
+            "stage": info.get("stage", ""),
+            "progress": info.get("progress", 0),
+            "error": info.get("error"),
+        }
+        for acc, info in _BOOTING_ACCELS.items()
+    ]
+
+    summary: dict[str, Any] = {
+        "configured": configured,
+        "auto_boot_enabled": bool(state.get("auto_boot_enabled", True)),
+        "idle_shutdown_minutes": int(state.get("idle_shutdown_minutes", 15)),
+        "default_accelerator": state.get("default_accelerator") or "L4",
+        "quantize_8bit": bool(state.get("quantize_8bit", True)),
+        "enabled_accelerators": state.get("enabled_accelerators") or [],
+        "eligible_specs": state.get("eligible_specs") or [],
+        "drive_models": state.get("drive_models") or [],
+        "booting": booting_list,
+        "active_runtime_count": len(state.get("active_runtimes") or []),
+        "last_synced_at": state.get("last_synced_at"),
+        "last_error": state.get("last_error"),
+    }
+
+    if include_admin_details:
+        rmap = state.get("runtime_worker_map") or {}
+        now_ts = time.time()
+        enriched_rts = []
+        for rt in state.get("active_runtimes") or []:
+            meta = rmap.get(rt["name"]) or {}
+            last_act = float(meta.get("last_activity_ts") or meta.get("started_ts") or now_ts)
+            enriched_rts.append(
+                {
+                    **rt,
+                    "worker_id": meta.get("worker_id"),
+                    "started_at": meta.get("started_at"),
+                    "boot_state": meta.get("boot_state", "running"),
+                    "boot_message": meta.get("boot_message", ""),
+                    "idle_minutes": round(max(0.0, (now_ts - last_act) / 60.0), 1),
+                }
+            )
+        summary.update(
+            {
+                "account_email": (creds or {}).get("account_email") or "",
+                "subscription_tier": state.get("subscription_tier") or "",
+                "active_runtimes": enriched_rts,
+            }
+        )
+
+    return summary
+
+
+def get_virtual_colab_auto_workers(real_workers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Expose enabled Colab API GPUs cleanly as on-demand cloud GPU cards when no matching live GPU is up."""
+    creds = load_oauth_creds()
+    if not creds:
+        return []
+    state = load_colab_api_state()
+    if not state.get("auto_boot_enabled", True):
+        return []
+
+    eligible_by_acc = {g["accelerator"]: g for g in (state.get("eligible_specs") or [])}
+    enabled = state.get("enabled_accelerators") or []
+    drive_models = state.get("drive_models") or []
+
+    # Avoid duplicating a standby card if a real online worker of that GPU class is already connected
+    live_classes = {
+        (w.get("gpu_class") or "").lower()
+        for w in real_workers
+        if w.get("status") != "offline" and w.get("provider") not in ("modal", "colab_auto")
+    }
+    live_names = " ".join(
+        (w.get("gpu_name") or "").upper()
+        for w in real_workers
+        if w.get("status") != "offline" and w.get("provider") not in ("modal", "colab_auto")
+    )
+
+    virtual: list[dict[str, Any]] = []
+    for acc in enabled:
+        spec = eligible_by_acc.get(acc)
+        if not spec:
+            continue
+        cls_key = str(spec.get("gpu_class") or "").lower()
+        if cls_key in live_classes or acc in live_names:
+            continue
+
+        booting = _BOOTING_ACCELS.get(acc)
+        status = "loading" if booting else "online"
+        msg = (
+            booting.get("stage") or f"正在启动云端显卡 {spec['gpu_name']}..."
+            if booting
+            else "按需自动唤醒 · 提交任务自动开机，空闲自动休眠"
+        )
+        virtual.append(
+            {
+                "worker_id": f"colab-auto-{acc}",
+                "name": f"云端弹性节点 · {acc}",
+                "provider": "colab_auto",
+                "gpu_name": spec["gpu_name"],
+                "gpu_class": spec["gpu_class"],
+                "vram_total_mb": spec["vram_total_mb"],
+                "vram_used_mb": 0,
+                "ram_total_mb": spec["ram_total_mb"],
+                "drive_free_gb": None,
+                "loaded_model_id": None,
+                "installed_models": drive_models,
+                "supported_tasks": spec.get("supported_tasks") or ["t2i", "i2i", "t2v", "i2v"],
+                "status": status,
+                "status_message": msg,
+                "current_job_id": None,
+                "seconds_since_heartbeat": 0,
+                "created_at": state.get("last_synced_at") or utc_now_iso(),
+            }
+        )
+    return virtual
+
+
+def pick_best_colab_accelerator(model_id: str, requested_worker_id: str | None = None) -> str | None:
+    """Choose the best enabled Colab API GPU for a given model/request."""
+    if not load_oauth_creds():
+        return None
+    state = load_colab_api_state()
+    if not state.get("auto_boot_enabled", True):
+        return None
+
+    enabled = list(state.get("enabled_accelerators") or [])
+    if not enabled:
+        return None
+
+    if requested_worker_id and is_colab_auto_worker_id(requested_worker_id):
+        req_acc = accel_from_auto_worker_id(requested_worker_id)
+        if req_acc in enabled:
+            return req_acc
+
+    from .catalog import MODEL_MAP
+
+    model = MODEL_MAP.get(model_id) or {}
+    min_vram = int(model.get("min_vram_gb") or 24)
+
+    # Prefer default accelerator if it meets model VRAM requirement
+    default_acc = str(state.get("default_accelerator") or "L4").upper()
+    eligible_by_acc = {g["accelerator"]: g for g in (state.get("eligible_specs") or [])}
+
+    def _vram_gb(acc: str) -> float:
+        spec = eligible_by_acc.get(acc) or ACCEL_META.get(acc) or {}
+        return float(spec.get("vram_total_mb") or 24576) / 1024.0
+
+    if default_acc in enabled and _vram_gb(default_acc) >= min_vram:
+        return default_acc
+
+    # Otherwise pick the cheapest enabled GPU meeting min_vram
+    candidates = [a for a in enabled if _vram_gb(a) >= min_vram]
+    if candidates:
+        candidates.sort(key=lambda a: (ACCEL_META.get(a, {}).get("est_cu_hr", 50.0), _vram_gb(a)))
+        return candidates[0]
+
+    return default_acc if default_acc in enabled else enabled[0]
+
+
+async def _wait_operation(op: dict[str, Any], timeout: float = 210.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while not op.get("done"):
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"等待 Colab 运行时分配超时 ({timeout}s)")
+        op_name = op.get("name")
+        if not op_name:
+            break
+        wait_s = max(2, int(min(25, rem)))
+        try:
+            op = await _colab_request(
+                "GET",
+                f"{COLAB_V1_BASE}/{op_name}:wait",
+                params={"timeout": f"{wait_s}s"},
+                timeout=wait_s + 15.0,
+            )
+        except Exception:
+            try:
+                op = await _colab_request("GET", f"{COLAB_API_BASE}/{op_name}", timeout=20.0)
+            except Exception:
+                op = await _colab_request("GET", f"{COLAB_V1_BASE}/{op_name}", timeout=20.0)
+            if not op.get("done"):
+                await asyncio.sleep(2.5)
+    if op.get("error"):
+        raise RuntimeError(f"Colab 分配运行时失败：{op['error']}")
+    return op.get("response") or op
+
+
+def _build_headless_bootstrap_code(
+    *,
+    control_plane_url: str,
+    worker_token: str,
+    worker_name: str,
+    runtime_name: str,
+    quantize_8bit: bool,
+    preload_model: str | None = None,
+) -> str:
+    """Python code executed inside the newly provisioned Colab Jupyter kernel."""
+    cfg = {
+        "control_plane_url": control_plane_url.rstrip("/"),
+        "worker_token": worker_token,
+        "worker_name": worker_name,
+        "runtime_name": runtime_name,
+        "quantize_8bit": bool(quantize_8bit),
+        "preload_model": preload_model or "",
+    }
+    return f"""
+import importlib, json, os, subprocess, sys, time, traceback
+from pathlib import Path
+
+CFG = {json.dumps(cfg, ensure_ascii=False)}
+WORKER_DIR = Path("/content/prism_worker")
+WORKER_DIR.mkdir(parents=True, exist_ok=True)
+LOG_PATH = WORKER_DIR / "worker.log"
+
+log_f = open(LOG_PATH, "w", buffering=1, encoding="utf-8")
+sys.stdout = log_f
+sys.stderr = log_f
+
+def say(msg):
+    print(f"[PrismBoot {{time.strftime('%H:%M:%S')}}] {{msg}}", flush=True)
+
+try:
+    os.environ["PRISM_HEADLESS_MODE"] = "1"
+    os.environ["PRISM_COLAB_RUNTIME_NAME"] = CFG["runtime_name"]
+    os.environ["PRISM_CONTROL_PLANE_URL"] = CFG["control_plane_url"]
+    os.environ["PRISM_WORKER_TOKEN"] = CFG["worker_token"]
+    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+
+    say("开始配置无头 GPU 推理环境...")
+    base_pkgs = [
+        "huggingface_hub>=1.0",
+        "hf_transfer",
+        "transformers>=5.17",
+        "accelerate>=1.1.0",
+        "safetensors>=0.8.0",
+        "bitsandbytes>=0.45.0",
+        "pillow",
+        "psutil",
+        "requests",
+    ]
+    say("安装/核对基础依赖 (bitsandbytes / transformers / hf_transfer)...")
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--upgrade", *base_pkgs])
+
+    need_diff = False
+    try:
+        import diffusers
+        if not hasattr(diffusers, "QwenImage21Pipeline"):
+            need_diff = True
+    except Exception:
+        need_diff = True
+
+    if need_diff:
+        say("正在安装最新版 diffusers (支持 QwenImage21Pipeline)...")
+        subprocess.check_call([
+            sys.executable, "-m", "pip", "install", "-q", "--upgrade",
+            "git+https://github.com/huggingface/diffusers.git",
+        ])
+
+    import requests
+    worker_file = WORKER_DIR / "colab_worker.py"
+    say(f"从中台拉取最新 colab_worker.py -> {{CFG['control_plane_url']}}")
+    r = requests.get(
+        f"{{CFG['control_plane_url']}}/api/worker/colab-script",
+        headers={{"X-Worker-Token": CFG["worker_token"]}},
+        timeout=30,
+    )
+    r.raise_for_status()
+    worker_file.write_bytes(r.content)
+
+    if str(WORKER_DIR) not in sys.path:
+        sys.path.insert(0, str(WORKER_DIR))
+    import colab_worker
+    importlib.reload(colab_worker)
+
+    say(f"启动 PrismColabWorker ({{CFG['worker_name']}}, 8bit={{CFG['quantize_8bit']}})...")
+    colab_worker.start_colab_worker(
+        control_plane_url=CFG["control_plane_url"],
+        worker_token=CFG["worker_token"],
+        worker_name=CFG["worker_name"],
+        preload_model=CFG["preload_model"] or None,
+        quantize_8bit=CFG["quantize_8bit"],
+    )
+except Exception:
+    traceback.print_exc()
+    sys.stdout.flush()
+    raise
+""".strip()
+
+
+async def _launch_code_on_runtime(conn_url: str, proxy_token: str, code: str) -> str:
+    """Create a Jupyter kernel on the Colab runtime, submit execute_request, wait until busy, and detach."""
+    base = conn_url.rstrip("/")
+    headers = {PROXY_HEADER: proxy_token}
+
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        kr = await client.post(f"{base}/api/kernels", headers=headers, json={})
+        if kr.status_code >= 400:
+            raise RuntimeError(f"创建 Colab Jupyter 内核失败 ({kr.status_code}): {kr.text[:300]}")
+        kernel_id = kr.json()["id"]
+
+    session_id = uuid.uuid4().hex
+    msg_id = uuid.uuid4().hex
+    u = urllib.parse.urlsplit(base)
+    ws_scheme = "wss" if u.scheme == "https" else "ws"
+    ws_path = f"{u.path.rstrip('/')}/api/kernels/{kernel_id}/channels"
+    ws_url = urllib.parse.urlunsplit(
+        (ws_scheme, u.netloc, ws_path, urllib.parse.urlencode({"session_id": session_id}), "")
+    )
+
+    execute_msg = {
+        "channel": "shell",
+        "header": {
+            "msg_id": msg_id,
+            "username": "prism-studio",
+            "session": session_id,
+            "msg_type": "execute_request",
+            "version": "5.3",
+        },
+        "parent_header": {},
+        "metadata": {},
+        "content": {
+            "code": code,
+            "silent": False,
+            "store_history": False,
+            "user_expressions": {},
+            "allow_stdin": False,
+            "stop_on_error": True,
+        },
+    }
+
+    ssl_ctx = ssl.create_default_context() if ws_scheme == "wss" else None
+    connect_kwargs: dict[str, Any] = {"open_timeout": 30, "close_timeout": 5}
+    if ssl_ctx is not None:
+        connect_kwargs["ssl"] = ssl_ctx
+
+    try:
+        ws_cm = websockets.connect(ws_url, additional_headers=headers, **connect_kwargs)
+    except TypeError:
+        ws_cm = websockets.connect(ws_url, extra_headers=headers, **connect_kwargs)
+
+    async with ws_cm as ws:
+        await ws.send(json.dumps(execute_msg))
+        deadline = time.monotonic() + 25.0
+        while time.monotonic() < deadline:
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+            except asyncio.TimeoutError:
+                break
+            try:
+                frame = json.loads(raw) if isinstance(raw, (str, bytes)) else {}
+            except Exception:
+                continue
+            parent_id = (frame.get("parent_header") or {}).get("msg_id")
+            mtype = (frame.get("header") or {}).get("msg_type")
+            content = frame.get("content") or {}
+            if parent_id == msg_id and mtype == "status" and content.get("execution_state") == "busy":
+                # Detached kernel is now actively executing bootstrap & worker!
+                break
+            if parent_id == msg_id and mtype == "error":
+                raise RuntimeError(f"Colab 内核引导报错：{content.get('ename')}: {content.get('evalue')}")
+
+    return kernel_id
+
+
+def _update_queued_jobs_stage(text: str, progress: int | None = None) -> None:
+    try:
+        for job in list_jobs(limit=15):
+            if job["status"] == "queued" and not job.get("is_demo"):
+                fields: dict[str, Any] = {"stage_text": text}
+                if progress is not None:
+                    fields["progress"] = progress
+                update_job(job["job_id"], **fields)
+    except Exception:
+        pass
+
+
+async def start_colab_runtime(
+    accelerator: str = "L4",
+    *,
+    preload_model: str | None = None,
+    triggered_by: str = "admin",
+) -> dict[str, Any]:
+    """Provision (or reuse) a headless Colab GPU runtime via official API and launch PrismColabWorker."""
+    acc = accelerator.upper()
+    async with _BOOT_LOCK:
+        if acc in _BOOTING_ACCELS:
+            return {"status": "already_booting", "accelerator": acc, **_BOOTING_ACCELS[acc]}
+
+        _BOOTING_ACCELS[acc] = {
+            "stage": f"正在通过云端算力 API 检查并分配 {acc} 显卡...",
+            "progress": 8,
+            "started_at": utc_now_iso(),
+            "runtime_name": None,
+            "error": None,
+        }
+
+    def _set_stage(stage: str, pct: int) -> None:
+        if acc in _BOOTING_ACCELS:
+            _BOOTING_ACCELS[acc]["stage"] = stage
+            _BOOTING_ACCELS[acc]["progress"] = pct
+        _update_queued_jobs_stage(stage, pct)
+
+    try:
+        state = await sync_colab_api_state()
+        eligible_specs = state.get("eligible_specs") or []
+        spec_entry = next((g for g in eligible_specs if g["accelerator"] == acc), None)
+        if not spec_entry:
+            avail = ", ".join(g["accelerator"] for g in eligible_specs) or "无"
+            raise RuntimeError(f"当前账号不支持分配 {acc} 显卡（可用：{avail}）")
+
+        # 1. Reuse existing active runtime of same accelerator if already alive
+        existing_rts = (await _colab_request("GET", f"{COLAB_API_BASE}/runtimes")).get("runtimes") or []
+        rt_obj = next(
+            (
+                rt
+                for rt in existing_rts
+                if str((rt.get("runtimeSpec") or {}).get("accelerator") or "").upper() == acc
+            ),
+            None,
+        )
+
+        if rt_obj:
+            rname = rt_obj["name"]
+            _set_stage(f"检测到已分配的 {acc} 显卡实例，正在刷新连接凭证...", 22)
+            rt_obj = await _colab_request("GET", f"{COLAB_API_BASE}/{rname}")
+        else:
+            _set_stage(f"正在向 Google 云端申请 {spec_entry['gpu_name']} 实例（通常需 15–45 秒）...", 15)
+            op = await _colab_request(
+                "POST",
+                f"{COLAB_API_BASE}/runtimes",
+                params={"requestId": str(uuid.uuid4())},
+                json_body={"runtimeSpec": spec_entry["key"]},
+                timeout=45.0,
+            )
+            rt_obj = await _wait_operation(op, timeout=210.0)
+            rname = rt_obj.get("name") or ""
+            if rname and not (rt_obj.get("connectionInfo") or {}).get("url"):
+                rt_obj = await _colab_request("GET", f"{COLAB_API_BASE}/{rname}")
+
+        rname = rt_obj.get("name") or ""
+        conn = rt_obj.get("connectionInfo") or {}
+        conn_url = conn.get("url")
+        proxy_token = conn.get("token")
+        if not conn_url or not proxy_token:
+            raise RuntimeError("Colab 运行时已分配，但未返回有效的 Jupyter connectionInfo")
+
+        _BOOTING_ACCELS[acc]["runtime_name"] = rname
+        _set_stage(f"{spec_entry['gpu_name']} 已就绪，正在远程安装 8-bit 加速环境并启动算力节点（约 1–2 分钟）...", 32)
+
+        worker_name = f"云端-{acc}-自动节点"
+        code = _build_headless_bootstrap_code(
+            control_plane_url=_default_control_plane_url(),
+            worker_token=WORKER_TOKEN,
+            worker_name=worker_name,
+            runtime_name=rname,
+            quantize_8bit=bool(state.get("quantize_8bit", True)),
+            preload_model=preload_model,
+        )
+        kernel_id = await _launch_code_on_runtime(conn_url, proxy_token, code)
+
+        now_ts = time.time()
+        cur_state = load_colab_api_state()
+        rmap = dict(cur_state.get("runtime_worker_map") or {})
+        rmap[rname] = {
+            "runtime_name": rname,
+            "accelerator": acc,
+            "worker_name": worker_name,
+            "worker_id": None,
+            "kernel_id": kernel_id,
+            "started_at": utc_now_iso(),
+            "started_ts": now_ts,
+            "last_activity_ts": now_ts,
+            "triggered_by": triggered_by,
+            "boot_state": "bootstrapping",
+            "boot_message": "远程环境安装中（bitsandbytes / diffusers），完成后将自动上线",
+        }
+        save_colab_api_state({"runtime_worker_map": rmap})
+        await sync_colab_api_state()
+
+        # Poll up to 4 minutes for the remote worker to finish pip install & register online
+        deadline = time.monotonic() + 260.0
+        registered_wid: str | None = None
+        while time.monotonic() < deadline:
+            await asyncio.sleep(4.0)
+            workers = list_workers()
+            matched = next(
+                (
+                    w
+                    for w in workers
+                    if w["status"] != "offline"
+                    and (w["name"] == worker_name or acc in (w.get("gpu_name") or "").upper())
+                ),
+                None,
+            )
+            if matched:
+                registered_wid = matched["worker_id"]
+                break
+
+            # Read tail of /content/prism_worker/worker.log over Jupyter Contents API for real-time progress!
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    lr = await client.get(
+                        f"{conn_url.rstrip('/')}/api/contents/content/prism_worker/worker.log",
+                        params={"format": "text"},
+                        headers={PROXY_HEADER: proxy_token},
+                    )
+                    if lr.status_code == 200:
+                        txt = str(lr.json().get("content") or "").strip()
+                        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+                        if lines:
+                            last_ln = lines[-1][-120:]
+                            if "diffusers" in last_ln.lower():
+                                _set_stage("正在安装推理引擎 diffusers，即将上线...", 48)
+                            elif "colab_worker" in last_ln.lower() or "启动" in last_ln:
+                                _set_stage("依赖安装完成，正在向中台注册显卡节点...", 60)
+                            elif "traceback" in txt.lower() or "error:" in last_ln.lower():
+                                raise RuntimeError(f"远程启动日志报错：{last_ln}")
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+
+        cur_state = load_colab_api_state()
+        rmap = dict(cur_state.get("runtime_worker_map") or {})
+        if rname in rmap:
+            rmap[rname]["worker_id"] = registered_wid
+            rmap[rname]["last_activity_ts"] = time.time()
+            rmap[rname]["boot_state"] = "online" if registered_wid else "timeout_waiting_register"
+            rmap[rname]["boot_message"] = (
+                "算力节点已注册上线" if registered_wid else "运行时已开机，仍在安装依赖中（稍后自动上线）"
+            )
+            save_colab_api_state({"runtime_worker_map": rmap})
+
+        if registered_wid:
+            _set_stage(f"{spec_entry['gpu_name']} 已上线，正在认领任务并准备模型...", 65)
+        return {
+            "ok": True,
+            "runtime_name": rname,
+            "accelerator": acc,
+            "kernel_id": kernel_id,
+            "worker_id": registered_wid,
+        }
+    except Exception as exc:
+        if acc in _BOOTING_ACCELS:
+            _BOOTING_ACCELS[acc]["error"] = str(exc)
+        save_colab_api_state({"last_error": str(exc)})
+        _update_queued_jobs_stage(f"云端显卡自动开机失败：{exc}")
+        raise
+    finally:
+        _BOOTING_ACCELS.pop(acc, None)
+
+
+async def stop_colab_runtime(runtime_name: str) -> dict[str, Any]:
+    rname = runtime_name if runtime_name.startswith("runtimes/") else f"runtimes/{runtime_name}"
+    await _colab_request(
+        "DELETE",
+        f"{COLAB_API_BASE}/{rname}",
+        params={"allowMissing": "true"},
+        timeout=30.0,
+    )
+    state = load_colab_api_state()
+    rmap = dict(state.get("runtime_worker_map") or {})
+    meta = rmap.pop(rname, None)
+    save_colab_api_state({"runtime_worker_map": rmap})
+    if meta and meta.get("worker_id"):
+        try:
+            remove_worker(meta["worker_id"])
+        except Exception:
+            pass
+    await sync_colab_api_state()
+    return {"ok": True, "deleted": rname}
+
+
+async def fetch_runtime_boot_log(runtime_name: str, tail_chars: int = 3500) -> str:
+    rname = runtime_name if runtime_name.startswith("runtimes/") else f"runtimes/{runtime_name}"
+    rt = await _colab_request("GET", f"{COLAB_API_BASE}/{rname}", timeout=20.0)
+    conn = rt.get("connectionInfo") or {}
+    if not conn.get("url") or not conn.get("token"):
+        return "暂无可用连接信息"
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        r = await client.get(
+            f"{conn['url'].rstrip('/')}/api/contents/content/prism_worker/worker.log",
+            params={"format": "text"},
+            headers={PROXY_HEADER: conn["token"]},
+        )
+        if r.status_code == 404:
+            return "日志文件尚未生成（可能仍在初始化）"
+        if r.status_code >= 400:
+            return f"读取日志失败 ({r.status_code})"
+        txt = str(r.json().get("content") or "")
+        return txt[-tail_chars:]
+
+
+def touch_colab_activity(worker_id: str | None = None) -> None:
+    """Refresh idle timer whenever any job or worker activity happens."""
+    state = load_colab_api_state()
+    rmap = state.get("runtime_worker_map") or {}
+    if not rmap:
+        return
+    now_ts = time.time()
+    changed = False
+    for rname, meta in rmap.items():
+        if worker_id is None or meta.get("worker_id") == worker_id:
+            meta["last_activity_ts"] = now_ts
+            changed = True
+    if changed:
+        save_colab_api_state({"runtime_worker_map": rmap})
+
+
+async def idle_shutdown_watchdog_loop() -> None:
+    """Background daemon on control plane: auto-delete idle Colab API runtimes to save Compute Units."""
+    while True:
+        try:
+            await asyncio.sleep(30.0)
+            if not load_oauth_creds():
+                continue
+            state = load_colab_api_state()
+            idle_limit_min = int(state.get("idle_shutdown_minutes") or 0)
+            if idle_limit_min <= 0:
+                continue
+            rmap = dict(state.get("runtime_worker_map") or {})
+            if not rmap:
+                continue
+
+            # Check if any active jobs exist right now
+            jobs = list_jobs(limit=25)
+            has_active_job = any(
+                j["status"] in ("queued", "claimed", "loading_model", "running", "uploading") and not j.get("is_demo")
+                for j in jobs
+            )
+            workers = list_workers()
+            busy_worker_ids = {
+                w["worker_id"]
+                for w in workers
+                if w["status"] in ("busy", "loading") or w.get("current_job_id")
+            }
+
+            now_ts = time.time()
+            if has_active_job:
+                touch_colab_activity(None)
+                continue
+
+            for rname, meta in list(rmap.items()):
+                wid = meta.get("worker_id")
+                if wid and wid in busy_worker_ids:
+                    touch_colab_activity(wid)
+                    continue
+                if meta.get("accelerator") in _BOOTING_ACCELS:
+                    continue
+                last_act = float(meta.get("last_activity_ts") or meta.get("started_ts") or now_ts)
+                if (now_ts - last_act) >= idle_limit_min * 60:
+                    try:
+                        await stop_colab_runtime(rname)
+                    except Exception:
+                        pass
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            await asyncio.sleep(15.0)

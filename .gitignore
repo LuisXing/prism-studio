@@ -1,0 +1,33 @@
+# Local deployment & runtime secrets (NEVER commit)
+.prism-deploy.local.json
+public-link.txt
+.env
+.env.*
+*secret*.json
+*oauth*.json
+studio_secrets.json
+colab_api_state.json
+modal_state.json
+*.pem
+*.key
+*.db
+*.db-shm
+*.db-wal
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini

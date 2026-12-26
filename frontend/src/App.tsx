@@ -1,0 +1,393 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  Activity,
+  CheckCircle2,
+  Cpu,
+  Image as ImageIcon,
+  Layers,
+  Loader2,
+  Sparkles,
+  XCircle,
+} from 'lucide-react'
+import { api } from './api/client'
+import { AdminConsole } from './components/AdminConsole'
+import { CloudGallery } from './components/CloudGallery'
+import { ComputeHub } from './components/ComputeHub'
+import { CreationStudio } from './components/CreationStudio'
+import type {
+  AssetItem,
+  BootstrapResponse,
+  ColabApiStatus,
+  JobItem,
+  ModalStatus,
+  ModelSpec,
+  TaskType,
+  WorkerCommand,
+  WorkerNode,
+} from './types'
+
+type NavTab = 'studio' | 'gallery' | 'compute'
+
+interface ToastItem {
+  id: number
+  msg: string
+  type: 'info' | 'success' | 'error'
+}
+
+export default function App() {
+  const isAdminRoute = window.location.pathname.startsWith('/admin')
+
+  const [nav, setNav] = useState<NavTab>('studio')
+  const [boot, setBoot] = useState<BootstrapResponse | null>(null)
+  const [workers, setWorkers] = useState<WorkerNode[]>([])
+  const [models, setModels] = useState<ModelSpec[]>([])
+  const [modalStatus, setModalStatus] = useState<ModalStatus | null>(null)
+  const [colabApiStatus, setColabApiStatus] = useState<ColabApiStatus | null>(null)
+  const [jobs, setJobs] = useState<JobItem[]>([])
+  const [commands, setCommands] = useState<WorkerCommand[]>([])
+  const [galleryItems, setGalleryItems] = useState<AssetItem[]>([])
+  const [loading, setLoading] = useState(true)
+  const [toasts, setToasts] = useState<ToastItem[]>([])
+
+  // Shared Studio State
+  const [taskType, setTaskType] = useState<TaskType>('t2i')
+  const [selectedModelId, setSelectedModelId] = useState<string>('qwen-image-2.1-uncensored')
+  const [selectedWorkerId, setSelectedWorkerId] = useState<string>('auto')
+  const [prompt, setPrompt] = useState<string>('')
+  const [negativePrompt, setNegativePrompt] = useState<string>('')
+  const [refAssets, setRefAssets] = useState<AssetItem[]>([])
+
+  const addToast = useCallback((msg: string, type: 'info' | 'success' | 'error' = 'info') => {
+    const id = Date.now() + Math.random()
+    setToasts((prev) => [...prev.slice(-3), { id, msg, type }])
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id))
+    }, 4200)
+  }, [])
+
+  const fetchAll = useCallback(async (isInitial = false) => {
+    try {
+      const [b, g] = await Promise.all([api.bootstrap(), api.listGallery({})])
+      setBoot(b)
+      setWorkers(b.workers)
+      setModels(b.models)
+      setModalStatus(b.modal)
+      setColabApiStatus(b.colab_api)
+      setJobs(b.recent_jobs)
+      setCommands(b.recent_commands)
+      setGalleryItems(g.items)
+    } catch (err: any) {
+      if (isInitial) addToast(err?.message || '连接服务失败', 'error')
+    } finally {
+      if (isInitial) setLoading(false)
+    }
+  }, [addToast])
+
+  useEffect(() => {
+    fetchAll(true)
+  }, [fetchAll])
+
+  const hasActiveWork = useMemo(() => {
+    const jobActive = jobs.some((j) => ['queued', 'claimed', 'loading_model', 'running', 'uploading'].includes(j.status))
+    const cmdActive = commands.some((c) => ['pending', 'running'].includes(c.status))
+    const bootingActive = Boolean(colabApiStatus?.booting && colabApiStatus.booting.length > 0)
+    return jobActive || cmdActive || bootingActive
+  }, [jobs, commands, colabApiStatus])
+
+  useEffect(() => {
+    const interval = window.setInterval(async () => {
+      try {
+        const [wRes, jRes] = await Promise.all([api.getWorkers(), api.listJobs(40)])
+        setWorkers(wRes.workers)
+        setModels(wRes.models)
+        if (wRes.modal) setModalStatus(wRes.modal)
+        if (wRes.colab_api) setColabApiStatus((prev) => ({ ...(prev || {}), ...wRes.colab_api }))
+        setCommands(wRes.commands)
+        setJobs((prev) => {
+          const hadRunning = prev.some((x) => !['completed', 'failed', 'cancelled'].includes(x.status))
+          const nowCompleted = jRes.jobs.some(
+            (x) => x.status === 'completed' && !prev.some((p) => p.job_id === x.job_id && p.status === 'completed'),
+          )
+          if (hadRunning && nowCompleted) {
+            api.listGallery({}).then((g) => setGalleryItems(g.items)).catch(() => {})
+          }
+          return jRes.jobs
+        })
+      } catch {
+        // silent poll
+      }
+    }, hasActiveWork ? 2000 : 5000)
+    return () => window.clearInterval(interval)
+  }, [hasActiveWork])
+
+  const onlineWorkers = useMemo(() => workers.filter((w) => w.status !== 'offline'), [workers])
+  const studioCount = useMemo(() => galleryItems.filter((a) => a.source === 'studio').length, [galleryItems])
+
+  const handleSendToMode = (mode: 'i2i' | 'i2v', asset: AssetItem) => {
+    setTaskType(mode)
+    setRefAssets([asset])
+    const compatible = models.filter((m) => m.tasks.includes(mode))
+    const best = compatible.find((m) => m.drive_ready) || compatible.find((m) => m.recommended) || compatible[0]
+    if (best) setSelectedModelId(best.id)
+    setNav('studio')
+    addToast(`已载入至「${mode === 'i2i' ? '图生图 / 编辑' : '图生视频'}」`, 'info')
+  }
+
+  const handleReusePrompt = (asset: AssetItem) => {
+    if (asset.prompt) setPrompt(asset.prompt)
+    if (asset.task_type && ['t2i', 'i2i', 't2v', 'i2v'].includes(asset.task_type)) {
+      setTaskType(asset.task_type as TaskType)
+    }
+    if (asset.model_id && models.some((m) => m.id === asset.model_id)) {
+      setSelectedModelId(asset.model_id)
+    }
+    setNav('studio')
+    addToast('已复用历史作品提示词与模型设置', 'info')
+  }
+
+  const handleUseModelInStudio = (model: ModelSpec, task: TaskType) => {
+    setTaskType(task)
+    setSelectedModelId(model.id)
+    setNav('studio')
+    addToast(`已切换工作台模型：${model.short_name}`, 'info')
+  }
+
+  const handleToggleFavorite = async (assetId: string) => {
+    try {
+      const { asset } = await api.toggleFavorite(assetId)
+      setGalleryItems((prev) => prev.map((a) => (a.asset_id === assetId ? asset : a)))
+    } catch (err: any) {
+      addToast(err?.message || '操作失败', 'error')
+    }
+  }
+
+  const handleDeleteAsset = async (assetId: string) => {
+    if (!window.confirm('确认从云端作品库删除该文件？删除后不可恢复。')) return
+    try {
+      await api.deleteAsset(assetId)
+      setGalleryItems((prev) => prev.filter((a) => a.asset_id !== assetId))
+      addToast('已删除云端作品', 'info')
+    } catch (err: any) {
+      addToast(err?.message || '删除失败', 'error')
+    }
+  }
+
+  const handleRescanGallery = async () => {
+    try {
+      const res = await api.rescanGallery()
+      const g = await api.listGallery({})
+      setGalleryItems(g.items)
+      addToast(`同步完成（新增 ${res.indexed_studio} 件工作站作品）`, 'success')
+    } catch (err: any) {
+      addToast(err?.message || '同步失败', 'error')
+    }
+  }
+
+  const handleCancelJob = async (jobId: string) => {
+    try {
+      const { job } = await api.cancelJob(jobId)
+      setJobs((prev) => prev.map((j) => (j.job_id === jobId ? job : j)))
+      addToast('已取消该任务', 'info')
+    } catch (err: any) {
+      addToast(err?.message || '取消失败', 'error')
+    }
+  }
+
+  if (loading || !boot) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center gap-3 text-slate-300">
+        <Loader2 className="h-8 w-8 text-indigo-400 animate-spin" />
+        <div className="text-sm">正在连接 Prism Studio...</div>
+      </div>
+    )
+  }
+
+  const toastNode = (
+    <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-sm">
+      {toasts.map((t) => (
+        <div
+          key={t.id}
+          className={`px-4 py-2.5 rounded-xl border shadow-2xl backdrop-blur-xl text-xs flex items-center gap-2 ${
+            t.type === 'success'
+              ? 'bg-emerald-950/90 border-emerald-500/40 text-emerald-100'
+              : t.type === 'error'
+                ? 'bg-rose-950/90 border-rose-500/40 text-rose-100'
+                : 'bg-slate-900/95 border-white/15 text-slate-100'
+          }`}
+        >
+          {t.type === 'success' ? (
+            <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+          ) : t.type === 'error' ? (
+            <XCircle className="h-4 w-4 text-rose-400 shrink-0" />
+          ) : (
+            <Sparkles className="h-4 w-4 text-indigo-400 shrink-0" />
+          )}
+          <span>{t.msg}</span>
+        </div>
+      ))}
+    </div>
+  )
+
+  if (isAdminRoute) {
+    return (
+      <>
+        <AdminConsole
+          workers={workers}
+          models={models}
+          modalStatus={modalStatus || boot.modal}
+          colabApiStatus={colabApiStatus || boot.colab_api}
+          isLocalAdmin={boot.is_local_admin}
+          commands={commands}
+          storage={boot.storage}
+          driveAccount={boot.drive_account}
+          galleryItems={galleryItems}
+          onRefresh={() => fetchAll(false)}
+          onRescanGallery={handleRescanGallery}
+          onToast={addToast}
+        />
+        {toastNode}
+      </>
+    )
+  }
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      {/* CLEAN CLIENT-FACING TOP BAR */}
+      <header className="sticky top-0 z-30 border-b border-white/[0.07] bg-[#080a0f]/85 backdrop-blur-xl">
+        <div className="max-w-[1680px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+          {/* Brand */}
+          <div className="flex items-center gap-2.5 shrink-0">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 via-violet-500 to-sky-400 flex items-center justify-center shadow-lg shadow-indigo-500/30 shrink-0">
+              <Sparkles className="h-5 w-5 text-white" />
+            </div>
+            <div className="whitespace-nowrap">
+              <div className="text-sm font-bold tracking-tight text-white flex items-center gap-2">
+                PRISM STUDIO
+                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md bg-indigo-500/20 text-indigo-300 border border-indigo-400/30 whitespace-nowrap">
+                  AI 视觉工作站
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-400 hidden xl:block">
+                图像与视频一站式创作 · 云端存储 · 实时显卡调度
+              </div>
+            </div>
+          </div>
+
+          {/* Center Nav Pills */}
+          <nav className="flex items-center gap-1 bg-white/[0.04] p-1 rounded-xl border border-white/[0.07] shrink-0">
+            {([
+              { id: 'studio', label: '创作工作台', icon: <Layers className="h-3.5 w-3.5 shrink-0" /> },
+              { id: 'gallery', label: `云端作品库 (${studioCount})`, icon: <ImageIcon className="h-3.5 w-3.5 shrink-0" /> },
+              { id: 'compute', label: '显卡与模型', icon: <Cpu className="h-3.5 w-3.5 shrink-0" /> },
+            ] as const).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setNav(item.id)}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
+                  nav === item.id
+                    ? 'bg-indigo-500 text-white shadow shadow-indigo-500/30'
+                    : 'text-slate-300 hover:text-white hover:bg-white/5'
+                }`}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+              </button>
+            ))}
+          </nav>
+
+          {/* Right Live GPU Status */}
+          <div className="hidden lg:flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setNav('compute')}
+              className={`px-3 py-1.5 rounded-xl border text-xs flex items-center gap-2 whitespace-nowrap transition cursor-pointer ${
+                onlineWorkers.length > 0
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200 hover:bg-emerald-500/15'
+                  : 'bg-white/[0.04] border-white/10 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  onlineWorkers.length > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'
+                }`}
+              />
+              {onlineWorkers.length > 0
+                ? onlineWorkers[0].provider === 'colab_auto'
+                  ? onlineWorkers[0].status === 'loading'
+                    ? `${onlineWorkers[0].gpu_name} · 唤醒中`
+                    : `${onlineWorkers[0].gpu_name} · 自动待命`
+                  : `${onlineWorkers[0].gpu_name} · 在线`
+                : '云端算力未上线'}
+            </button>
+
+            {hasActiveWork && (
+              <div className="px-2.5 py-1.5 rounded-xl bg-sky-500/15 border border-sky-400/30 text-xs text-sky-200 flex items-center gap-1.5 whitespace-nowrap">
+                <Activity className="h-3.5 w-3.5 animate-pulse shrink-0" />
+                生成中
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* MAIN WORKSPACE */}
+      <main className="flex-1 max-w-[1680px] w-full mx-auto px-4 sm:px-6 py-5">
+        {nav === 'studio' && (
+          <CreationStudio
+            taskType={taskType}
+            setTaskType={setTaskType}
+            selectedModelId={selectedModelId}
+            setSelectedModelId={setSelectedModelId}
+            selectedWorkerId={selectedWorkerId}
+            setSelectedWorkerId={setSelectedWorkerId}
+            prompt={prompt}
+            setPrompt={setPrompt}
+            negativePrompt={negativePrompt}
+            setNegativePrompt={setNegativePrompt}
+            refAssets={refAssets}
+            setRefAssets={setRefAssets}
+            models={models}
+            workers={workers}
+            imageResolutions={boot.image_resolutions}
+            videoResolutions={boot.video_resolutions}
+            jobs={jobs}
+            galleryItems={galleryItems}
+            onJobCreated={(job) => setJobs((prev) => [job, ...prev])}
+            onCancelJob={handleCancelJob}
+            onSendToMode={handleSendToMode}
+            onToggleFavorite={handleToggleFavorite}
+            onGoCompute={() => setNav('compute')}
+            onToast={addToast}
+          />
+        )}
+
+        {nav === 'gallery' && (
+          <CloudGallery
+            items={galleryItems}
+            onRescan={handleRescanGallery}
+            onToggleFavorite={handleToggleFavorite}
+            onDelete={handleDeleteAsset}
+            onSendToMode={handleSendToMode}
+            onReusePrompt={handleReusePrompt}
+            onToast={addToast}
+          />
+        )}
+
+        {nav === 'compute' && (
+          <ComputeHub
+            workers={workers}
+            models={models}
+            selectedWorkerId={selectedWorkerId}
+            setSelectedWorkerId={setSelectedWorkerId}
+            onUseModelInStudio={handleUseModelInStudio}
+            onRefresh={() => fetchAll(false)}
+            onToast={addToast}
+          />
+        )}
+      </main>
+
+      {toastNode}
+    </div>
+  )
+}
