@@ -58,7 +58,8 @@ for _d in (STUDIO_OUTPUTS_DIR, STUDIO_UPLOADS_DIR):
 
 DRIVE_ACCOUNT_EMAIL = os.environ.get("PRISM_DRIVE_ACCOUNT", "your-google-account@gmail.com")
 SERVER_PORT = int(os.environ.get("PRISM_PORT", "8787"))
-WORKER_HEARTBEAT_TIMEOUT_SEC = int(os.environ.get("PRISM_WORKER_TIMEOUT", "600"))
+# Workers run a dedicated 10s background heartbeat thread even during 30GB downloads & GPU inference
+WORKER_HEARTBEAT_TIMEOUT_SEC = int(os.environ.get("PRISM_WORKER_TIMEOUT", "120"))
 
 
 def load_or_create_secrets() -> dict[str, str]:

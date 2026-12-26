@@ -1094,8 +1094,8 @@ async def fetch_runtime_boot_log(runtime_name: str, tail_chars: int = 3500) -> s
         return txt[-tail_chars:]
 
 
-def touch_colab_activity(worker_id: str | None = None) -> None:
-    """Refresh idle timer whenever any job or worker activity happens."""
+def touch_colab_activity(worker_id: str | None = None, worker_name: str | None = None) -> None:
+    """Refresh idle timer (and auto-link worker_id) whenever any job or worker activity happens."""
     state = load_colab_api_state()
     rmap = state.get("runtime_worker_map") or {}
     if not rmap:
@@ -1103,18 +1103,63 @@ def touch_colab_activity(worker_id: str | None = None) -> None:
     now_ts = time.time()
     changed = False
     for rname, meta in rmap.items():
-        if worker_id is None or meta.get("worker_id") == worker_id:
+        # Auto-bind worker_id if a runtime was started without capturing it yet
+        if worker_id and not meta.get("worker_id"):
+            if worker_name and meta.get("worker_name") == worker_name:
+                meta["worker_id"] = worker_id
+                changed = True
+            elif len(rmap) == 1:
+                meta["worker_id"] = worker_id
+                changed = True
+
+        if worker_id is None or meta.get("worker_id") == worker_id or (worker_name and meta.get("worker_name") == worker_name):
             meta["last_activity_ts"] = now_ts
             changed = True
     if changed:
         save_colab_api_state({"runtime_worker_map": rmap})
 
 
+def _parse_iso_ts(val: str | None) -> float:
+    if not val:
+        return 0.0
+    try:
+        return dt.datetime.fromisoformat(val.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _reap_orphaned_running_jobs() -> None:
+    """Fail jobs stuck in active state when their assigned GPU worker has gone offline."""
+    try:
+        workers = {w["worker_id"]: w for w in list_workers()}
+        for job in list_jobs(limit=30):
+            if job.get("is_demo"):
+                continue
+            if job["status"] not in ("claimed", "loading_model", "running", "uploading"):
+                continue
+            awid = job.get("assigned_worker_id")
+            if not awid or awid.startswith("modal-"):
+                continue
+            w = workers.get(awid)
+            if w is None or w["status"] == "offline":
+                update_job(
+                    job["job_id"],
+                    status="failed",
+                    stage_text="云端显卡连接已断开",
+                    error_message="执行该任务的云端显卡已断开连接（可能被平台回收或休眠），请重新提交任务以自动唤醒新显卡。",
+                    finished_at=utc_now_iso(),
+                )
+    except Exception:
+        pass
+
+
 async def idle_shutdown_watchdog_loop() -> None:
-    """Background daemon on control plane: auto-delete idle Colab API runtimes to save Compute Units."""
+    """Background daemon on control plane: reap orphaned jobs and safely auto-delete truly idle Colab API runtimes."""
     while True:
         try:
             await asyncio.sleep(30.0)
+            _reap_orphaned_running_jobs()
+
             if not load_oauth_creds():
                 continue
             state = load_colab_api_state()
@@ -1125,12 +1170,21 @@ async def idle_shutdown_watchdog_loop() -> None:
             if not rmap:
                 continue
 
-            # Check if any active jobs exist right now
+            # Check active jobs AND recently completed jobs (never kill right after a job finishes!)
             jobs = list_jobs(limit=25)
             has_active_job = any(
                 j["status"] in ("queued", "claimed", "loading_model", "running", "uploading") and not j.get("is_demo")
                 for j in jobs
             )
+            latest_job_ts = max(
+                (
+                    max(_parse_iso_ts(j.get("finished_at")), _parse_iso_ts(j.get("started_at")), _parse_iso_ts(j.get("created_at")))
+                    for j in jobs
+                    if not j.get("is_demo")
+                ),
+                default=0.0,
+            )
+
             workers = list_workers()
             busy_worker_ids = {
                 w["worker_id"]
@@ -1139,18 +1193,20 @@ async def idle_shutdown_watchdog_loop() -> None:
             }
 
             now_ts = time.time()
-            if has_active_job:
+            if has_active_job or busy_worker_ids:
                 touch_colab_activity(None)
                 continue
 
             for rname, meta in list(rmap.items()):
-                wid = meta.get("worker_id")
-                if wid and wid in busy_worker_ids:
-                    touch_colab_activity(wid)
-                    continue
                 if meta.get("accelerator") in _BOOTING_ACCELS:
                     continue
-                last_act = float(meta.get("last_activity_ts") or meta.get("started_ts") or now_ts)
+                last_act = max(
+                    float(meta.get("last_activity_ts") or 0.0),
+                    float(meta.get("started_ts") or 0.0),
+                    latest_job_ts,
+                )
+                if last_act <= 0:
+                    continue
                 if (now_ts - last_act) >= idle_limit_min * 60:
                     try:
                         await stop_colab_runtime(rname)

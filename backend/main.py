@@ -403,11 +403,19 @@ class AccessPolicyRequest(BaseModel):
     require_access_link: bool
 
 
-async def _bg_start_colab_runtime(accelerator: str, preload_model: str | None = None, triggered_by: str = "client") -> None:
+async def _bg_start_colab_runtime(
+    accelerator: str,
+    preload_model: str | None = None,
+    triggered_by: str = "client",
+    cmd_id: str | None = None,
+) -> None:
     try:
-        await start_colab_runtime(accelerator, preload_model=preload_model, triggered_by=triggered_by)
-    except Exception:
-        pass
+        res = await start_colab_runtime(accelerator, preload_model=preload_model, triggered_by=triggered_by)
+        if cmd_id:
+            update_command(cmd_id, "completed", 100, f"云端显卡 {accelerator} 已开机上线 ({res.get('worker_id') or '就绪'})")
+    except Exception as exc:
+        if cmd_id:
+            update_command(cmd_id, "failed", 0, f"开机失败：{exc}")
 
 
 # ---------- Client / Studio Endpoints ----------
@@ -554,7 +562,7 @@ async def api_send_worker_command(
                 {"model_id": req.model_id, "provider": "colab_auto", "accelerator": acc},
             )
             update_command(cmd_id, "running", 15, f"正在通过云端算力 API 启动 {acc} 显卡并预加载 {req.model_id}...")
-            asyncio.create_task(_bg_start_colab_runtime(acc, preload_model=req.model_id, triggered_by="warmup"))
+            asyncio.create_task(_bg_start_colab_runtime(acc, preload_model=req.model_id, triggered_by="warmup", cmd_id=cmd_id))
             return {"command": cmd}
         raise HTTPException(status_code=400, detail="该显卡尚未开机，提交生成或点击预热显卡将自动唤醒")
 
@@ -1254,6 +1262,7 @@ def worker_register(
 ) -> dict[str, Any]:
     _require_worker_auth(x_worker_token)
     worker = upsert_worker(req.model_dump())
+    touch_colab_activity(req.worker_id, req.name)
     return {"ok": True, "worker": worker}
 
 
@@ -1266,7 +1275,7 @@ def worker_heartbeat(
     worker = upsert_worker(req.model_dump())
 
     if req.status in ("busy", "loading") or req.current_job_id:
-        touch_colab_activity(req.worker_id)
+        touch_colab_activity(req.worker_id, req.name)
 
     next_command = None
     next_job = None
@@ -1275,7 +1284,7 @@ def worker_heartbeat(
         if not next_command:
             next_job = claim_next_job_for_worker(req.worker_id, req.supported_tasks)
             if next_job:
-                touch_colab_activity(req.worker_id)
+                touch_colab_activity(req.worker_id, req.name)
                 # Attach input asset metadata so Colab can load from Drive or fetch via HTTP
                 resolved_inputs = []
                 for aid in next_job.get("input_asset_ids") or []:
@@ -1310,6 +1319,7 @@ def worker_command_update(
     cmd = update_command(command_id, req.status, req.progress, req.message)
     if not cmd:
         raise HTTPException(status_code=404, detail="Command not found")
+    touch_colab_activity(cmd.get("worker_id"))
     return {"ok": True, "command": cmd}
 
 
@@ -1323,6 +1333,7 @@ def worker_job_progress(
     job = update_job(job_id, status=req.status, progress=req.progress, stage_text=req.stage_text)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    touch_colab_activity(job.get("assigned_worker_id"))
     return {"ok": True, "job": job}
 
 
@@ -1341,6 +1352,7 @@ async def worker_job_artifact(
     job = get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    touch_colab_activity(job.get("assigned_worker_id"))
     content = await file.read()
     asset = save_studio_output(
         job=job,

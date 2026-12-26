@@ -508,7 +508,7 @@ def update_job(job_id: str, **fields: Any) -> dict[str, Any] | None:
     with get_conn() as conn:
         conn.execute(f"UPDATE jobs SET {set_sql} WHERE job_id = ?", (*updates.values(), job_id))
         row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
-        if row and row["assigned_worker_id"]:
+        if row and row["assigned_worker_id"] and updates.get("status") not in ("failed", "cancelled"):
             conn.execute(
                 "UPDATE workers SET last_heartbeat = ? WHERE worker_id = ?",
                 (utc_now_ts(), row["assigned_worker_id"]),
