@@ -150,6 +150,23 @@ export default function App() {
   }, [hasActiveWork, accessBlockedMsg])
 
   const onlineWorkers = useMemo(() => workers.filter((w) => w.status !== 'offline'), [workers])
+
+  // Seamless handover: if user selected standby colab-auto-A100 and real A100 just came online, auto-switch selection to it!
+  useEffect(() => {
+    if (selectedWorkerId === 'auto') return
+    if (onlineWorkers.some((w) => w.worker_id === selectedWorkerId)) return
+    if (selectedWorkerId.startsWith('colab-auto-')) {
+      const acc = selectedWorkerId.replace('colab-auto-', '').toUpperCase()
+      const matchedReal = onlineWorkers.find(
+        (w) => w.provider !== 'colab_auto' && w.provider !== 'modal' && w.gpu_name.toUpperCase().includes(acc),
+      )
+      if (matchedReal) {
+        setSelectedWorkerId(matchedReal.worker_id)
+        return
+      }
+    }
+    setSelectedWorkerId('auto')
+  }, [onlineWorkers, selectedWorkerId])
   const liveRealWorker = useMemo(
     () => onlineWorkers.find((w) => w.provider !== 'colab_auto' && w.provider !== 'modal' && w.status !== 'error') || null,
     [onlineWorkers],

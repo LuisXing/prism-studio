@@ -696,8 +696,24 @@ async def api_create_job(
 
     chosen_modal_wid: str | None = None
     chosen_colab_acc: str | None = None
+    resolved_target_worker_id: str | None = req.target_worker_id or None
     if req.target_worker_id:
         chosen = next((w for w in online_workers if w["worker_id"] == req.target_worker_id), None)
+        # Auto-handover: if client selected colab-auto-A100 before boot and a real A100 is now online, route to the real A100!
+        if not chosen and is_colab_auto_worker_id(req.target_worker_id):
+            wanted_acc = req.target_worker_id.removeprefix("colab-auto-").upper()
+            chosen = next(
+                (
+                    w
+                    for w in online_workers
+                    if w["provider"] not in ("modal", "colab_auto")
+                    and w["status"] != "error"
+                    and wanted_acc in (w.get("gpu_name") or "").upper()
+                ),
+                None,
+            )
+            if chosen:
+                resolved_target_worker_id = chosen["worker_id"]
         if not chosen and not req.allow_demo_fallback:
             raise HTTPException(status_code=409, detail="你指定的显卡节点当前离线或不在本链接允许范围内，请重新选择")
         if chosen and chosen["provider"] == "modal":
@@ -748,7 +764,7 @@ async def api_create_job(
     effective_target = (
         chosen_modal_wid
         if chosen_modal_wid
-        else (None if chosen_colab_acc else (req.target_worker_id or None))
+        else (None if chosen_colab_acc else resolved_target_worker_id)
     )
 
     job = create_job(
