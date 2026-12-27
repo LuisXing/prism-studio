@@ -101,7 +101,7 @@ MODEL_CATALOG: list[dict[str, Any]] = [
         "local_dir_name": "Wan2.1-T2V-1.3B-Diffusers",
         "extra_dir_name": None,
         "marker_files": ["Wan-AI__Wan2.1-T2V-1.3B-Diffusers__bf16.complete.json"],
-        "est_disk_gb": 6.8,
+        "est_disk_gb": 14.5,
         "min_vram_gb": 16,
         "recommended_gpu": "T4-16GB / L4-24GB / A100-40GB",
         "capabilities": ["文生视频", "480P 流畅动态", "小体积省云盘", "Apache-2.0"],
@@ -112,7 +112,7 @@ MODEL_CATALOG: list[dict[str, Any]] = [
         "max_ref_images": 0,
         "default_fps": 16,
         "default_frames": 49,
-        "description": "最适合当前 113 GB 剩余云盘的首选开源视频模型（仅占 ~6.8 GB），无商业审查，T4/L4/A100 均可流畅生成 3–5 秒短视频素材。",
+        "description": "轻量高速开源文生视频模型（含 UMT5 文本编码器约 ~14.5 GB），无商业审查，T4/L4/A100 均可流畅生成 3–5 秒短视频素材。",
     },
     {
         "id": "ltx-video",

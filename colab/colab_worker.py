@@ -67,7 +67,7 @@ KNOWN_MODELS: dict[str, dict[str, Any]] = {
     "wan2.1-t2v-1.3b": {
         "pipeline_kind": "wan_t2v",
         "repo_id": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
-        "est_headless_gb": 6.8,
+        "est_headless_gb": 14.5,
         "extra_repo_id": None,
         "local_dir_name": "Wan2.1-T2V-1.3B-Diffusers",
         "extra_dir_name": None,
@@ -204,17 +204,28 @@ def probe_gpu_stats() -> dict[str, Any]:
     }
 
 
-def dir_size_bytes(path: Path) -> int:
+def dir_size_bytes(path: Path, exclude_hf_cache: bool = False) -> int:
     total = 0
+    cache_total = 0
     if not path.exists():
         return 0
-    for root, _, files in os.walk(path):
+    for root, dirs, files in os.walk(path):
+        is_cache = ".cache" in Path(root).parts
+        if exclude_hf_cache and is_cache:
+            for fn in files:
+                try:
+                    cache_total += (Path(root) / fn).stat().st_size
+                except OSError:
+                    pass
+            continue
         for fn in files:
             try:
                 total += (Path(root) / fn).stat().st_size
             except OSError:
                 pass
-    return total
+    # During HuggingFace snapshot_download, blobs land in .cache first and get moved/linked into root.
+    # Take max(finalized, cache) instead of summing both so GB progress never double-counts to 200%!
+    return max(total, cache_total) if exclude_hf_cache else total
 
 
 def scan_installed_models() -> list[str]:
@@ -426,6 +437,10 @@ def _filter_supported_kwargs(callable_obj, kwargs: dict[str, Any]) -> dict[str, 
     return {k: v for k, v in kwargs.items() if k in sig.parameters}
 
 
+class _JobCancelled(Exception):
+    """Raised immediately inside worker when user cancels an active job."""
+
+
 class PrismColabWorker:
     def __init__(
         self,
@@ -456,6 +471,14 @@ class PrismColabWorker:
         self.status = "online"
         self.status_message = "就绪，等待前端任务"
         self.current_job_id: str | None = None
+        self._cancelled_jobs: set[str] = set()
+
+    def _is_cancelled(self, job_id: str | None) -> bool:
+        return bool(job_id and job_id in self._cancelled_jobs)
+
+    def _check_cancelled(self, job_id: str | None) -> None:
+        if self._is_cancelled(job_id):
+            raise _JobCancelled(f"Job {job_id} cancelled by user")
 
     def _payload(self) -> dict[str, Any]:
         hw = probe_gpu_stats()
@@ -528,20 +551,27 @@ class PrismColabWorker:
 
         stop_evt = threading.Event()
         start_ts = time.time()
-        start_bytes = dir_size_bytes(local_dest)
+        start_bytes = dir_size_bytes(local_dest, exclude_hf_cache=True)
 
         def _monitor() -> None:
             while not stop_evt.wait(2.5):
                 if not report_fn:
                     continue
-                cur = dir_size_bytes(local_dest)
+                cur = dir_size_bytes(local_dest, exclude_hf_cache=True)
                 elapsed = max(1.0, time.time() - start_ts)
                 speed_mbs = max(0.0, (cur - start_bytes) / (1024**2) / elapsed)
                 gb = cur / (1024**3)
-                if est_gb > 0:
-                    report_fn(f"正在通过 Xet 极速通道拉取 {repo_id.split('/')[-1]}：{gb:.1f} / {est_gb:.1f} GB ({speed_mbs:.0f} MB/s)")
-                else:
-                    report_fn(f"正在通过 Xet 极速通道拉取 {repo_id.split('/')[-1]}：{gb:.1f} GB ({speed_mbs:.0f} MB/s)")
+                try:
+                    if est_gb > 0:
+                        display_gb = min(gb, est_gb) if gb > est_gb * 1.05 else gb
+                        report_fn(
+                            f"正在通过 Xet 极速通道拉取 {repo_id.split('/')[-1]}：{display_gb:.1f} / {est_gb:.1f} GB ({speed_mbs:.0f} MB/s)"
+                        )
+                    else:
+                        report_fn(f"正在通过 Xet 极速通道拉取 {repo_id.split('/')[-1]}：{gb:.1f} GB ({speed_mbs:.0f} MB/s)")
+                except _JobCancelled:
+                    # Monitor thread cannot abort snapshot_download directly; main thread checks immediately on return
+                    return
 
         mon_t = threading.Thread(target=_monitor, daemon=True)
         mon_t.start()
@@ -933,14 +963,20 @@ class PrismColabWorker:
         return images
 
     def _report_job_progress(self, job_id: str, status: str, progress: int, stage_text: str) -> None:
+        self._check_cancelled(job_id)
         try:
-            self.session.post(
+            resp = self.session.post(
                 f"{self.base_url}/api/worker/jobs/{job_id}/progress",
                 json={"status": status, "progress": int(progress), "stage_text": stage_text},
                 timeout=15,
             )
+            if resp.status_code == 200:
+                data = resp.json()
+                if data.get("cancelled"):
+                    self._cancelled_jobs.add(job_id)
         except Exception:
             pass
+        self._check_cancelled(job_id)
 
     def handle_command(self, cmd: dict[str, Any]) -> None:
         cid = cmd["command_id"]
@@ -1003,10 +1039,15 @@ class PrismColabWorker:
                         job_id, "loading_model", min(35, max(10, int(p * 0.35))), m
                     ),
                 )
+                # load_model sets self.status = 'online'; restore 'busy' while inference runs
+                self.status = "busy"
+                self.status_message = f"正在推理 {task_type} ({model_id})"
+
+            self._check_cancelled(job_id)
 
             # 2. Execute LLM Chat, Image, or Video Pipeline
             if task_type == "chat":
-                from transformers import TextIteratorStreamer
+                from transformers import StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
 
                 messages_in = list(params.get("messages") or [])
                 system_prompt = str(params.get("system_prompt") or "").strip()
@@ -1047,6 +1088,12 @@ class PrismColabWorker:
                     target_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
                 model_inputs = {k: v.to(target_dev) for k, v in model_inputs.items()}
 
+                worker_ref = self
+
+                class _CancelStoppingCriteria(StoppingCriteria):
+                    def __call__(self, input_ids, scores, **kwargs) -> bool:
+                        return worker_ref._is_cancelled(job_id)
+
                 streamer = TextIteratorStreamer(tok, skip_prompt=True, skip_special_tokens=True)
                 gen_kwargs = {
                     **model_inputs,
@@ -1056,6 +1103,7 @@ class PrismColabWorker:
                     "top_p": top_p,
                     "pad_token_id": tok.pad_token_id or tok.eos_token_id,
                     "streamer": streamer,
+                    "stopping_criteria": StoppingCriteriaList([_CancelStoppingCriteria()]),
                 }
 
                 self._report_job_progress(job_id, "running", 40, "大模型正在思考并流式生成回复...")
@@ -1075,6 +1123,7 @@ class PrismColabWorker:
                 chunks: list[str] = []
                 last_push = 0.0
                 for piece in streamer:
+                    self._check_cancelled(job_id)
                     chunks.append(piece)
                     now = time.time()
                     if now - last_push >= 1.0:
@@ -1084,6 +1133,7 @@ class PrismColabWorker:
                         self._report_job_progress(job_id, "running", pct, f"生成中：{preview}")
                         last_push = now
                 t_gen.join()
+                self._check_cancelled(job_id)
                 if gen_err:
                     raise gen_err[0]
 
@@ -1251,6 +1301,9 @@ class PrismColabWorker:
                     resp.raise_for_status()
 
             print(f"[PrismWorker] 任务完成：{job_id}")
+        except _JobCancelled:
+            print(f"[PrismWorker] 任务已被用户取消，立即中止并释放显卡队列：{job_id}")
+            self._cancelled_jobs.discard(job_id)
         except Exception as exc:
             err_text = f"{type(exc).__name__}: {exc}"
             print(f"[PrismWorker] 任务失败：{job_id} -> {err_text}")
@@ -1269,12 +1322,15 @@ class PrismColabWorker:
             self.status_message = f"就绪（当前显存模型：{self.loaded_model_id or '无'}）"
 
     def _bg_heartbeat_loop(self) -> None:
-        """Keep worker online & report live VRAM/status even during 30GB disk copy or GPU inference."""
+        """Keep worker online, report live VRAM/status, and detect user cancellations promptly."""
         while True:
-            time.sleep(10.0)
+            time.sleep(5.0)
             if self.status in ("loading", "busy"):
                 try:
-                    self.session.post(f"{self.base_url}/api/worker/register", json=self._payload(), timeout=12)
+                    resp = self.session.post(f"{self.base_url}/api/worker/register", json=self._payload(), timeout=12)
+                    if resp.status_code == 200 and self.current_job_id:
+                        if resp.json().get("cancel_current_job"):
+                            self._cancelled_jobs.add(self.current_job_id)
                 except Exception:
                     pass
 

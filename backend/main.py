@@ -608,6 +608,13 @@ async def api_send_worker_command(
         raise HTTPException(status_code=404, detail="找不到该算力节点")
     if worker["status"] == "offline":
         raise HTTPException(status_code=409, detail="该算力节点当前离线")
+    if worker["status"] == "busy" and worker.get("current_job_id"):
+        cur_job = get_job(worker["current_job_id"])
+        if cur_job and cur_job.get("status") not in ("completed", "failed", "cancelled"):
+            raise HTTPException(
+                status_code=409,
+                detail="当前显卡正在执行创作任务，请先在创作台点击「取消任务」或等当前任务完成后，再切换模型或释放显存。",
+            )
 
     payload: dict[str, Any] = {"load_mode": req.load_mode}
     if req.action in ("load_model", "download_model"):
@@ -625,6 +632,16 @@ async def api_send_worker_command(
                 "est_disk_gb": model["est_disk_gb"],
             }
         )
+
+    # Deduplicate identical pending commands so repeated clicks never pile up delayed unloads/loads
+    for existing_cmd in list_commands(limit=15):
+        if (
+            existing_cmd.get("worker_id") == worker_id
+            and existing_cmd.get("action") == req.action
+            and existing_cmd.get("status") == "pending"
+            and (existing_cmd.get("payload") or {}).get("model_id") == payload.get("model_id")
+        ):
+            return {"command": existing_cmd}
 
     cmd_id = f"cmd_{uuid.uuid4().hex[:10]}"
     cmd = create_command(cmd_id, worker_id, req.action, payload)
@@ -1313,7 +1330,12 @@ def worker_register(
     _require_worker_auth(x_worker_token)
     worker = upsert_worker(req.model_dump())
     touch_colab_activity(req.worker_id, req.name)
-    return {"ok": True, "worker": worker}
+    cancel_current = False
+    if req.current_job_id:
+        cur_job = get_job(req.current_job_id)
+        if cur_job and cur_job.get("status") == "cancelled":
+            cancel_current = True
+    return {"ok": True, "worker": worker, "cancel_current_job": cancel_current}
 
 
 @app.post("/api/worker/heartbeat")
@@ -1323,6 +1345,12 @@ def worker_heartbeat(
 ) -> dict[str, Any]:
     _require_worker_auth(x_worker_token)
     worker = upsert_worker(req.model_dump())
+
+    cancel_current = False
+    if req.current_job_id:
+        cur_job = get_job(req.current_job_id)
+        if cur_job and cur_job.get("status") == "cancelled":
+            cancel_current = True
 
     if req.status in ("busy", "loading") or req.current_job_id:
         touch_colab_activity(req.worker_id, req.name)
@@ -1356,6 +1384,7 @@ def worker_heartbeat(
         "worker": worker,
         "command": next_command,
         "job": next_job,
+        "cancel_current_job": cancel_current,
     }
 
 
@@ -1380,11 +1409,17 @@ def worker_job_progress(
     x_worker_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
     _require_worker_auth(x_worker_token)
+    existing = get_job(job_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Job not found")
+    # Never resurrect a job the user already cancelled; tell worker to abort immediately!
+    if existing.get("status") == "cancelled":
+        return {"ok": True, "cancelled": True, "job": existing}
     job = update_job(job_id, status=req.status, progress=req.progress, stage_text=req.stage_text)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     touch_colab_activity(job.get("assigned_worker_id"))
-    return {"ok": True, "job": job}
+    return {"ok": True, "cancelled": False, "job": job}
 
 
 @app.post("/api/worker/jobs/{job_id}/artifact")
@@ -1402,6 +1437,9 @@ async def worker_job_artifact(
     job = get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    if job.get("status") == "cancelled":
+        await file.read()
+        return {"ok": True, "cancelled": True, "job": job, "asset": None}
     touch_colab_activity(job.get("assigned_worker_id"))
     content = await file.read()
     asset = save_studio_output(
@@ -1423,7 +1461,7 @@ async def worker_job_artifact(
         output_asset_id=asset["asset_id"],
         finished_at=utc_now_iso(),
     )
-    return {"ok": True, "job": updated_job, "asset": asset}
+    return {"ok": True, "cancelled": False, "job": updated_job, "asset": asset}
 
 
 @app.post("/api/worker/jobs/{job_id}/text-result")
@@ -1436,6 +1474,8 @@ def worker_job_text_result(
     job = get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    if job.get("status") == "cancelled":
+        return {"ok": True, "cancelled": True, "job": job}
     touch_colab_activity(job.get("assigned_worker_id"))
     merged_params = dict(job.get("params") or {})
     merged_params["response_text"] = req.response_text
@@ -1463,7 +1503,7 @@ def worker_job_text_result(
         stage_text=f"回复生成完成（{req.tokens_generated} tokens{speed_note}）",
         finished_at=utc_now_iso(),
     )
-    return {"ok": True, "job": updated_job}
+    return {"ok": True, "cancelled": False, "job": updated_job}
 
 
 @app.post("/api/worker/jobs/{job_id}/fail")
@@ -1473,6 +1513,11 @@ def worker_job_fail(
     x_worker_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
     _require_worker_auth(x_worker_token)
+    existing = get_job(job_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if existing.get("status") == "cancelled":
+        return {"ok": True, "cancelled": True, "job": existing}
     job = update_job(
         job_id,
         status="failed",
@@ -1480,9 +1525,7 @@ def worker_job_fail(
         error_message=req.error_message,
         finished_at=utc_now_iso(),
     )
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-    return {"ok": True, "job": job}
+    return {"ok": True, "cancelled": False, "job": job}
 
 
 @app.get("/api/worker/assets/{asset_id}")
