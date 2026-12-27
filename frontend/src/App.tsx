@@ -65,6 +65,7 @@ export default function App() {
   const [prompt, setPrompt] = useState<string>('')
   const [negativePrompt, setNegativePrompt] = useState<string>('')
   const [refAssets, setRefAssets] = useState<AssetItem[]>([])
+  const [stageFocusAsset, setStageFocusAsset] = useState<AssetItem | null>(null)
 
   const addToast = useCallback((msg: string, type: 'info' | 'success' | 'error' = 'info') => {
     const id = Date.now() + Math.random()
@@ -185,11 +186,20 @@ export default function App() {
   const handleSendToMode = (mode: 'i2i' | 'i2v', asset: AssetItem) => {
     setTaskType(mode)
     setRefAssets([asset])
+    if (mode === 'i2i') {
+      setStageFocusAsset(asset)
+    }
     const compatible = models.filter((m) => m.tasks.includes(mode))
-    const best = compatible.find((m) => m.drive_ready) || compatible.find((m) => m.recommended) || compatible[0]
+    const best =
+      compatible.find((m) => m.is_ready ?? m.drive_ready) || compatible.find((m) => m.recommended) || compatible[0]
     if (best) setSelectedModelId(best.id)
     setNav('studio')
-    addToast(`已载入至「${mode === 'i2i' ? '图生图 / 编辑' : '图生视频'}」`, 'info')
+    addToast(
+      mode === 'i2i'
+        ? '已载入画布「持续优化」模式，可直接输入修改指令连续精修'
+        : '已载入至「图生视频」',
+      'info',
+    )
   }
 
   const handleReusePrompt = (asset: AssetItem) => {
@@ -511,6 +521,8 @@ export default function App() {
             setNegativePrompt={setNegativePrompt}
             refAssets={refAssets}
             setRefAssets={setRefAssets}
+            stageFocusAsset={stageFocusAsset}
+            onClearStageFocusAsset={() => setStageFocusAsset(null)}
             models={models}
             workers={workers}
             permissions={accessProfile?.permissions}

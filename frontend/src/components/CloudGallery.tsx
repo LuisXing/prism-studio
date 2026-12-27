@@ -240,7 +240,7 @@ export const CloudGallery: React.FC<Props> = ({
                             onClick={() => onSendToMode('i2i', item)}
                             className="px-2 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/30 text-[11px] text-indigo-300 flex items-center gap-1 cursor-pointer"
                           >
-                            <Layers className="h-3 w-3" /> 改图
+                            <Layers className="h-3 w-3" /> 持续优化
                           </button>
                         )}
                         {allowedTasks.includes('i2v') && (
@@ -360,7 +360,7 @@ export const CloudGallery: React.FC<Props> = ({
                           }}
                           className="py-2 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/35 text-xs font-medium text-indigo-200 border border-indigo-400/30 cursor-pointer"
                         >
-                          发往图生图精修
+                          基于此图持续优化
                         </button>
                       )}
                       {allowedTasks.includes('i2v') && (

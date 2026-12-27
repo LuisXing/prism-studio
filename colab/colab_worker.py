@@ -1558,43 +1558,88 @@ class PrismColabWorker:
                 resp.raise_for_status()
 
             elif task_type in ("t2i", "i2i"):
-                width = int(params.get("width") or 1024)
-                height = int(params.get("height") or 1024)
+                import math
+
+                raw_w = int(params.get("width") or 1024)
+                raw_h = int(params.get("height") or 1024)
+                width = max(256, int(round(raw_w / 16.0)) * 16)
+                height = max(256, int(round(raw_h / 16.0)) * 16)
                 steps = int(params.get("steps") or 36)
                 cfg_scale = float(params.get("cfg_scale") or 4.0)
                 seed = int(params.get("seed") or 42)
+                if seed < 0:
+                    seed = int.from_bytes(os.urandom(3), "big") % 2_147_483_647
                 gen_device = "cuda" if torch.cuda.is_available() else "cpu"
                 generator = torch.Generator(device=gen_device).manual_seed(seed)
-                self._report_job_progress(job_id, "running", 38, f"开始 GPU 推理（{width}×{height}，{steps} 步）")
-
-                def _step_callback(_pipe, step_idx, _timestep, cb_kwargs):
-                    pct = 38 + int(((step_idx + 1) / max(1, steps)) * 52)
-                    self._report_job_progress(
-                        job_id, "running", min(92, pct), f"GPU 正在采样推理：第 {step_idx + 1} / {steps} 步"
-                    )
-                    return cb_kwargs
 
                 month_dir = active_outputs_root() / dt.datetime.now().strftime("%Y-%m")
                 month_dir.mkdir(parents=True, exist_ok=True)
                 input_imgs = self._load_input_images(job) if task_type == "i2i" else []
+
+                active_pipe = self.pipe
+                effective_steps = steps
+                strength_used: float | None = None
+                if self.loaded_pipeline_kind == "flux_schnell" and task_type == "i2i" and input_imgs:
+                    from diffusers import FluxImg2ImgPipeline
+
+                    if self.aux_pipe is None:
+                        if hasattr(FluxImg2ImgPipeline, "from_pipe"):
+                            # Zero extra VRAM: share already-loaded transformer, text encoders & VAE
+                            self.aux_pipe = FluxImg2ImgPipeline.from_pipe(self.pipe)
+                        else:
+                            spec = KNOWN_MODELS[model_id]
+                            load_dir = self._ensure_weight_dir(
+                                spec["local_dir_name"],
+                                spec["repo_id"],
+                                allow_patterns=spec.get("allow_patterns"),
+                                est_gb=float(spec.get("est_headless_gb") or 31.4),
+                            )
+                            self.aux_pipe = _from_pretrained_bf16(FluxImg2ImgPipeline, str(load_dir))
+                            _apply_vram_placement(
+                                self.aux_pipe, probe_gpu_stats()["vram_total_mb"], prefer_full_gpu_gb=36.0
+                            )
+                    active_pipe = self.aux_pipe
+                    strength_used = max(0.15, min(0.95, float(params.get("strength") or 0.65)))
+                    # Guarantee at least 4 actual denoising steps even at low refinement strength
+                    effective_steps = max(steps, int(math.ceil(4.0 / max(0.25, strength_used))))
+
+                round_tag = f" · 第 {params.get('refine_round')} 轮精修" if params.get("refine_round") else ""
+                self._report_job_progress(
+                    job_id,
+                    "running",
+                    38,
+                    f"开始 GPU 推理（{width}×{height}，{effective_steps} 步{round_tag}）",
+                )
+
+                def _step_callback(_pipe, step_idx, _timestep, cb_kwargs):
+                    pct = 38 + int(((step_idx + 1) / max(1, effective_steps)) * 52)
+                    self._report_job_progress(
+                        job_id, "running", min(92, pct), f"GPU 正在采样推理：第 {step_idx + 1} / {effective_steps} 步"
+                    )
+                    return cb_kwargs
+
                 call_kwargs: dict[str, Any] = {
                     "prompt": job["prompt"],
                     "negative_prompt": job.get("negative_prompt") or None,
                     "width": width,
                     "height": height,
-                    "num_inference_steps": steps,
+                    "num_inference_steps": effective_steps,
                     "true_cfg_scale": cfg_scale,
                     "guidance_scale": cfg_scale,
                     "generator": generator,
                     "callback_on_step_end": _step_callback,
                 }
                 if task_type == "i2i" and input_imgs:
-                    call_kwargs["image"] = input_imgs[0] if len(input_imgs) == 1 else input_imgs
+                    if strength_used is not None:
+                        call_kwargs["image"] = input_imgs[0].resize((width, height), Image.Resampling.LANCZOS)
+                        call_kwargs["strength"] = strength_used
+                    else:
+                        call_kwargs["image"] = input_imgs[0] if len(input_imgs) == 1 else input_imgs
                 # Drop None values and filter strictly to supported args of installed diffusers pipeline
                 call_kwargs = {k: v for k, v in call_kwargs.items() if v is not None}
-                call_kwargs = _filter_supported_kwargs(self.pipe.__call__, call_kwargs)
+                call_kwargs = _filter_supported_kwargs(active_pipe.__call__, call_kwargs)
 
-                result = self.pipe(**call_kwargs)
+                result = active_pipe(**call_kwargs)
                 out_img: Image.Image = result.images[0]
 
                 self._report_job_progress(job_id, "uploading", 95, "推理完成，正在写入 Google 云盘并回传前端...")

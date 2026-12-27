@@ -4,14 +4,18 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Columns2,
   Cpu,
   Download,
+  Eye,
   Film,
   Heart,
+  History,
   Image as ImageIcon,
   Layers,
   Loader2,
   Play,
+  Send,
   Shuffle,
   Sliders,
   Sparkles,
@@ -44,6 +48,8 @@ interface Props {
   setNegativePrompt: (v: string) => void
   refAssets: AssetItem[]
   setRefAssets: React.Dispatch<React.SetStateAction<AssetItem[]>>
+  stageFocusAsset?: AssetItem | null
+  onClearStageFocusAsset?: () => void
   models: ModelSpec[]
   workers: WorkerNode[]
   permissions?: AccessLinkPermissions
@@ -66,6 +72,40 @@ const MODE_TABS: { id: TaskType; label: string; sub: string; icon: React.ReactNo
   { id: 'i2v', label: '图生视频', sub: 'I2V', icon: <Play className="h-4 w-4" /> },
 ]
 
+const QUICK_REFINE_CHIPS = [
+  '光影更有层次感',
+  '细节更清晰锐利',
+  '皮肤质感更自然',
+  '修复手部与五官细节',
+  '电影胶片暖色调',
+  '背景柔和虚化',
+]
+
+function alignTo16(val: number, fallback: number): number {
+  const n = Number.isFinite(val) && val > 0 ? val : fallback
+  const clamped = Math.max(512, Math.min(1536, n))
+  return Math.max(256, Math.round(clamped / 16) * 16)
+}
+
+function computeAlignedDimensions(asset: AssetItem | null, fallbackW: number, fallbackH: number): { width: number; height: number } {
+  const rawW = asset?.width || fallbackW
+  const rawH = asset?.height || fallbackH
+  if (!rawW || !rawH) return { width: alignTo16(fallbackW, 1024), height: alignTo16(fallbackH, 1024) }
+  const maxSide = Math.max(rawW, rawH)
+  const scale = maxSide > 1536 ? 1536 / maxSide : maxSide < 512 ? 512 / maxSide : 1
+  return {
+    width: alignTo16(rawW * scale, fallbackW),
+    height: alignTo16(rawH * scale, fallbackH),
+  }
+}
+
+interface RefineChainNode {
+  asset: AssetItem
+  job: JobItem | null
+  round: number
+  instruction: string
+}
+
 export const CreationStudio: React.FC<Props> = ({
   taskType,
   setTaskType,
@@ -79,6 +119,8 @@ export const CreationStudio: React.FC<Props> = ({
   setNegativePrompt,
   refAssets,
   setRefAssets,
+  stageFocusAsset,
+  onClearStageFocusAsset,
   models,
   workers,
   permissions,
@@ -122,6 +164,7 @@ export const CreationStudio: React.FC<Props> = ({
 
   const [steps, setSteps] = useState<number>(36)
   const [cfgScale, setCfgScale] = useState<number>(4.0)
+  const [i2iStrength, setI2iStrength] = useState<number>(0.6)
   const [seed, setSeed] = useState<string>('')
   const [frames, setFrames] = useState<number>(49)
   const [fps, setFps] = useState<number>(16)
@@ -132,9 +175,50 @@ export const CreationStudio: React.FC<Props> = ({
   const [uploading, setUploading] = useState<boolean>(false)
   const [showGalleryPicker, setShowGalleryPicker] = useState<boolean>(false)
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
+  const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null)
+  const [extraAssets, setExtraAssets] = useState<Record<string, AssetItem>>({})
   const [checkerBg, setCheckerBg] = useState<boolean>(false)
 
+  // Continuous iterative refinement state
+  const [refineInstruction, setRefineInstruction] = useState<string>('')
+  const [refineKeepSubject, setRefineKeepSubject] = useState<boolean>(true)
+  const [refineModelId, setRefineModelId] = useState<string>('')
+  const [refineStrength, setRefineStrength] = useState<number>(0.55)
+  const [refining, setRefining] = useState<boolean>(false)
+  const [peekPrev, setPeekPrev] = useState<boolean>(false)
+  const [compareSplit, setCompareSplit] = useState<boolean>(false)
+  const [splitPct, setSplitPct] = useState<number>(50)
+
+  // Desktop drag-and-drop state
+  const [refDragActive, setRefDragActive] = useState<boolean>(false)
+  const [canvasDragActive, setCanvasDragActive] = useState<boolean>(false)
+  const refDragDepth = useRef<number>(0)
+  const canvasDragDepth = useRef<number>(0)
+
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const refineFileInputRef = useRef<HTMLInputElement | null>(null)
+  const refineInputRef = useRef<HTMLTextAreaElement | null>(null)
+
+  const i2iModels = useMemo(() => models.filter((m) => m.tasks.includes('i2i')), [models])
+  const effectiveRefineModel = useMemo(() => {
+    if (refineModelId && i2iModels.some((m) => m.id === refineModelId)) {
+      return i2iModels.find((m) => m.id === refineModelId) || null
+    }
+    if (i2iModels.some((m) => m.id === selectedModelId)) {
+      return i2iModels.find((m) => m.id === selectedModelId) || null
+    }
+    return i2iModels.find((m) => m.is_ready ?? m.drive_ready) || i2iModels[0] || null
+  }, [i2iModels, refineModelId, selectedModelId])
+
+  useEffect(() => {
+    if (!stageFocusAsset) return
+    setExtraAssets((prev) => ({ ...prev, [stageFocusAsset.asset_id]: stageFocusAsset }))
+    setSelectedAssetId(stageFocusAsset.asset_id)
+    setSelectedJobId(null)
+    setCompareSplit(false)
+    setPeekPrev(false)
+    window.setTimeout(() => refineInputRef.current?.focus(), 120)
+  }, [stageFocusAsset])
 
   useEffect(() => {
     if (isMiniMaxH3) {
@@ -178,27 +262,135 @@ export const CreationStudio: React.FC<Props> = ({
     }
   }
 
-  const handleFilesSelected = async (files: FileList | null) => {
-    if (!files || files.length === 0) return
-    const maxAllowed = maxRefAllowed
+  const extractImageFiles = (files: FileList | File[] | null | undefined): File[] => {
+    if (!files) return []
+    return Array.from(files).filter((f) => {
+      if (f.type && f.type.startsWith('image/')) return true
+      return /\.(png|jpe?g|webp|bmp|gif)$/i.test(f.name || '')
+    })
+  }
+
+  const handleFilesSelected = async (files: FileList | File[] | null, opts?: { focusCanvasForRefine?: boolean }) => {
+    const imgFiles = extractImageFiles(files)
+    if (imgFiles.length === 0) {
+      if (files && files.length > 0) {
+        onToast('请拖入或选择 PNG / JPG / WebP 格式的图片文件', 'error')
+      }
+      return
+    }
+    const maxAllowed = opts?.focusCanvasForRefine ? 1 : maxRefAllowed
     setUploading(true)
     try {
       const uploaded: AssetItem[] = []
-      for (const file of Array.from(files).slice(0, maxAllowed)) {
+      for (const file of imgFiles.slice(0, maxAllowed)) {
         const asset = await api.uploadReference(file)
         uploaded.push(asset)
       }
-      setRefAssets((prev) =>
-        taskType === 'i2v' && maxAllowed === 1
-          ? uploaded.slice(0, 1)
-          : [...prev, ...uploaded].slice(0, maxAllowed),
-      )
-      onToast(`已上传 ${uploaded.length} 张参考图`, 'success')
+      if (uploaded.length === 0) return
+      setExtraAssets((prev) => {
+        const next = { ...prev }
+        for (const a of uploaded) next[a.asset_id] = a
+        return next
+      })
+      if (opts?.focusCanvasForRefine) {
+        const target = uploaded[0]
+        setRefAssets([target])
+        setSelectedAssetId(target.asset_id)
+        setSelectedJobId(null)
+        setCompareSplit(false)
+        setPeekPrev(false)
+        onToast('已导入图片到画布，输入修改意见即可持续优化', 'success')
+        window.setTimeout(() => refineInputRef.current?.focus(), 80)
+      } else {
+        setRefAssets((prev) =>
+          taskType === 'i2v' && maxAllowed === 1
+            ? uploaded.slice(0, 1)
+            : [...prev, ...uploaded].slice(0, maxAllowed),
+        )
+        onToast(`已上传 ${uploaded.length} 张参考图`, 'success')
+      }
     } catch (err: any) {
       onToast(err?.message || '上传失败', 'error')
     } finally {
       setUploading(false)
       if (fileInputRef.current) fileInputRef.current.value = ''
+      if (refineFileInputRef.current) refineFileInputRef.current.value = ''
+    }
+  }
+
+  const handleRefDragEnter = (e: React.DragEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    refDragDepth.current += 1
+    setRefDragActive(true)
+  }
+
+  const handleRefDragOver = (e: React.DragEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    e.dataTransfer.dropEffect = 'copy'
+  }
+
+  const handleRefDragLeave = (e: React.DragEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    refDragDepth.current = Math.max(0, refDragDepth.current - 1)
+    if (refDragDepth.current === 0) setRefDragActive(false)
+  }
+
+  const handleRefDrop = (e: React.DragEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    refDragDepth.current = 0
+    setRefDragActive(false)
+    void handleFilesSelected(e.dataTransfer.files)
+  }
+
+  const handleCanvasDragEnter = (e: React.DragEvent) => {
+    if (!allowedTasks.includes('i2i')) return
+    e.preventDefault()
+    e.stopPropagation()
+    canvasDragDepth.current += 1
+    setCanvasDragActive(true)
+  }
+
+  const handleCanvasDragOver = (e: React.DragEvent) => {
+    if (!allowedTasks.includes('i2i')) return
+    e.preventDefault()
+    e.stopPropagation()
+    e.dataTransfer.dropEffect = 'copy'
+  }
+
+  const handleCanvasDragLeave = (e: React.DragEvent) => {
+    if (!allowedTasks.includes('i2i')) return
+    e.preventDefault()
+    e.stopPropagation()
+    canvasDragDepth.current = Math.max(0, canvasDragDepth.current - 1)
+    if (canvasDragDepth.current === 0) setCanvasDragActive(false)
+  }
+
+  const handleCanvasDrop = (e: React.DragEvent) => {
+    if (!allowedTasks.includes('i2i')) return
+    e.preventDefault()
+    e.stopPropagation()
+    canvasDragDepth.current = 0
+    setCanvasDragActive(false)
+    void handleFilesSelected(e.dataTransfer.files, { focusCanvasForRefine: true })
+  }
+
+  const handlePasteImage = (e: React.ClipboardEvent, focusCanvasForRefine: boolean) => {
+    const items = e.clipboardData?.items
+    if (!items) return
+    const pastedFiles: File[] = []
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile()
+        if (f) pastedFiles.push(f)
+      }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault()
+      void handleFilesSelected(pastedFiles, { focusCanvasForRefine })
     }
   }
 
@@ -240,6 +432,12 @@ export const CreationStudio: React.FC<Props> = ({
         seed: seed.trim() ? Number(seed.trim()) : -1,
         rgba: Boolean(transparentRgba && activeModel.supports_rgba),
       }
+      if (taskType === 'i2i') {
+        params.strength = i2iStrength
+        if (refAssets[0]) {
+          params.parent_asset_id = refAssets[0].asset_id
+        }
+      }
       if (isVideo) {
         params.num_frames = frames
         params.fps = fps
@@ -256,7 +454,11 @@ export const CreationStudio: React.FC<Props> = ({
         allow_demo_fallback: false,
       })
       onJobCreated(job)
+      setSelectedAssetId(null)
+      onClearStageFocusAsset?.()
       setSelectedJobId(job.job_id)
+      setCompareSplit(false)
+      setPeekPrev(false)
       onToast('创作任务已提交至云端算力队列', 'success')
     } catch (err: any) {
       onToast(err?.message || '提交任务失败', 'error')
@@ -267,24 +469,193 @@ export const CreationStudio: React.FC<Props> = ({
 
   const visualJobs = useMemo(() => jobs.filter((j) => j.task_type !== 'chat'), [jobs])
 
+  const knownAssetsById = useMemo(() => {
+    const map: Record<string, AssetItem> = { ...extraAssets }
+    for (const a of galleryItems) map[a.asset_id] = a
+    for (const a of refAssets) map[a.asset_id] = a
+    if (stageFocusAsset) map[stageFocusAsset.asset_id] = stageFocusAsset
+    return map
+  }, [extraAssets, galleryItems, refAssets, stageFocusAsset])
+
   const activeStageJob = useMemo(() => {
+    if (selectedAssetId) {
+      return visualJobs.find((j) => j.output_asset_id === selectedAssetId) || null
+    }
     if (selectedJobId) {
       const found = visualJobs.find((j) => j.job_id === selectedJobId)
       if (found) return found
     }
     return visualJobs[0] || null
-  }, [visualJobs, selectedJobId])
+  }, [visualJobs, selectedJobId, selectedAssetId])
 
   const activeStageAsset = useMemo(() => {
+    if (selectedAssetId) {
+      return knownAssetsById[selectedAssetId] || null
+    }
     if (activeStageJob?.output_asset_id) {
-      return galleryItems.find((a) => a.asset_id === activeStageJob.output_asset_id) || null
+      return knownAssetsById[activeStageJob.output_asset_id] || null
     }
     const studioOnly = galleryItems.filter((a) => a.source === 'studio')
     if (!activeStageJob && studioOnly.length > 0) {
       return studioOnly[0]
     }
     return null
-  }, [activeStageJob, galleryItems])
+  }, [selectedAssetId, activeStageJob, knownAssetsById, galleryItems])
+
+  // Build version lineage chain (V0 original -> V1 -> V2 -> ...) for iterative refinement
+  const { refineChain, currentChainIndex, parentAsset } = useMemo(() => {
+    if (!activeStageAsset || activeStageAsset.media_type !== 'image') {
+      return { refineChain: [] as RefineChainNode[], currentChainIndex: -1, parentAsset: null as AssetItem | null }
+    }
+    const jobByOutput: Record<string, JobItem> = {}
+    const childrenByParent: Record<string, JobItem[]> = {}
+    for (const j of visualJobs) {
+      if (j.output_asset_id) {
+        jobByOutput[j.output_asset_id] = j
+      }
+      const pId = (j.params?.parent_asset_id as string | undefined) || (j.task_type === 'i2i' ? j.input_asset_ids?.[0] : undefined)
+      if (pId && j.output_asset_id && j.status === 'completed') {
+        if (!childrenByParent[pId]) childrenByParent[pId] = []
+        childrenByParent[pId].push(j)
+      }
+    }
+    Object.values(childrenByParent).forEach((arr) =>
+      arr.sort((a, b) => (a.created_at || '').localeCompare(b.created_at || '')),
+    )
+
+    // Walk backwards from activeStageAsset to root V0
+    const ancestors: { asset: AssetItem; job: JobItem | null }[] = []
+    const visited = new Set<string>()
+    let cursor: AssetItem | undefined = activeStageAsset
+    while (cursor && !visited.has(cursor.asset_id)) {
+      visited.add(cursor.asset_id)
+      const producer: JobItem | null = jobByOutput[cursor.asset_id] || null
+      ancestors.unshift({ asset: cursor, job: producer })
+      const pId: string | undefined =
+        (producer?.params?.parent_asset_id as string | undefined) ||
+        (producer?.task_type === 'i2i' ? producer.input_asset_ids?.[0] : undefined)
+      cursor = pId ? knownAssetsById[pId] : undefined
+    }
+
+    // Walk forwards along latest descendant branch so users can jump forward again after peeking at V0/V1
+    const fullList = [...ancestors]
+    let tailId = activeStageAsset.asset_id
+    while (true) {
+      const kids = childrenByParent[tailId]
+      if (!kids || kids.length === 0) break
+      const nextJob = kids[kids.length - 1]
+      const nextAsset = nextJob.output_asset_id ? knownAssetsById[nextJob.output_asset_id] : undefined
+      if (!nextAsset || visited.has(nextAsset.asset_id)) break
+      visited.add(nextAsset.asset_id)
+      fullList.push({ asset: nextAsset, job: nextJob })
+      tailId = nextAsset.asset_id
+    }
+
+    const chain: RefineChainNode[] = fullList.map((entry, idx) => ({
+      asset: entry.asset,
+      job: entry.job,
+      round: idx,
+      instruction:
+        idx === 0
+          ? entry.asset.source === 'upload'
+            ? '上传原图'
+            : entry.job?.prompt || entry.asset.prompt || '初始生成图'
+          : String(entry.job?.params?.refine_instruction || entry.job?.prompt || entry.asset.prompt || `第 ${idx} 轮优化`),
+    }))
+    const curIdx = chain.findIndex((n) => n.asset.asset_id === activeStageAsset.asset_id)
+    const pAsset = curIdx > 0 ? chain[curIdx - 1].asset : null
+    return { refineChain: chain, currentChainIndex: curIdx, parentAsset: pAsset }
+  }, [activeStageAsset, visualJobs, knownAssetsById])
+
+  const alignedRefineSize = useMemo(
+    () => computeAlignedDimensions(activeStageAsset, currentRes.width, currentRes.height),
+    [activeStageAsset, currentRes.width, currentRes.height],
+  )
+
+  const handleAppendQuickRefine = (chip: string) => {
+    setRefineInstruction((prev) => {
+      const cleaned = prev.trim()
+      if (!cleaned) return chip
+      if (cleaned.includes(chip)) return cleaned
+      return `${cleaned}，${chip}`
+    })
+    refineInputRef.current?.focus()
+  }
+
+  const handleIterativeRefine = async () => {
+    if (!activeStageAsset || activeStageAsset.media_type !== 'image') {
+      onToast('请先在画布中选中或拖入一张图片', 'error')
+      return
+    }
+    const rawInstr = refineInstruction.trim()
+    if (!rawInstr) {
+      onToast('请输入想在这张图上优化的修改指令', 'error')
+      refineInputRef.current?.focus()
+      return
+    }
+    if (!effectiveRefineModel) {
+      onToast('当前没有可用的图生图编辑模型', 'error')
+      return
+    }
+    if (onlineWorkers.length === 0) {
+      onToast('当前暂无在线 GPU 算力节点，请稍候或联系管理员开启算力', 'error')
+      return
+    }
+    if (!(effectiveRefineModel.is_ready ?? effectiveRefineModel.drive_ready)) {
+      onToast(`模型「${effectiveRefineModel.short_name}」尚未在云端部署`, 'error')
+      return
+    }
+
+    const isFluxRefine = effectiveRefineModel.id === 'flux-schnell'
+    const hasKeepWords = /保持|保留|不变|原图|keep|preserve|maintain/i.test(rawInstr)
+    const composedPrompt =
+      !isFluxRefine && refineKeepSubject && !hasKeepWords
+        ? `保持原图主体、人物特征与整体构图不变，仅按以下要求精细优化：${rawInstr}`
+        : rawInstr
+
+    const nextRound = Math.max(1, currentChainIndex >= 0 ? currentChainIndex + 1 : 1)
+    const refineSteps = effectiveRefineModel.default_steps || steps
+
+    setRefining(true)
+    try {
+      const { job } = await api.createJob({
+        task_type: 'i2i',
+        model_id: effectiveRefineModel.id,
+        prompt: composedPrompt,
+        negative_prompt: negativePrompt,
+        target_worker_id: selectedWorkerId === 'auto' ? null : selectedWorkerId,
+        input_asset_ids: [activeStageAsset.asset_id],
+        params: {
+          width: alignedRefineSize.width,
+          height: alignedRefineSize.height,
+          aspect_label: `${alignedRefineSize.width}×${alignedRefineSize.height}`,
+          steps: refineSteps,
+          cfg_scale: isFluxRefine ? 3.5 : cfgScale,
+          seed: -1,
+          strength: refineStrength,
+          parent_asset_id: activeStageAsset.asset_id,
+          refine_round: nextRound,
+          refine_instruction: rawInstr,
+          iterative_refine: true,
+        },
+        allow_demo_fallback: false,
+      })
+      setExtraAssets((prev) => ({ ...prev, [activeStageAsset.asset_id]: activeStageAsset }))
+      setRefAssets([activeStageAsset])
+      onJobCreated(job)
+      setSelectedAssetId(null)
+      onClearStageFocusAsset?.()
+      setSelectedJobId(job.job_id)
+      setRefineInstruction('')
+      setCompareSplit(false)
+      setPeekPrev(false)
+      onToast(`已提交第 ${nextRound} 轮持续优化，完成后将自动接力展示`, 'success')
+    } catch (err: any) {
+      onToast(err?.message || '提交优化任务失败', 'error')
+    } finally {
+      setRefining(false)
+    }
+  }
 
   const studioImageItems = useMemo(
     () => galleryItems.filter((a) => a.source === 'studio' && a.media_type === 'image'),
@@ -407,16 +778,27 @@ export const CreationStudio: React.FC<Props> = ({
             </div>
           )}
 
-          {/* Reference Image Area for I2I / I2V */}
+          {/* Reference Image Area for I2I / I2V (with Desktop Drag & Drop + Ctrl+V Paste) */}
           {needsRef && (
-            <div className="space-y-2">
+            <div
+              onDragEnter={handleRefDragEnter}
+              onDragOver={handleRefDragOver}
+              onDragLeave={handleRefDragLeave}
+              onDrop={handleRefDrop}
+              onPaste={(e) => handlePasteImage(e, false)}
+              className={`space-y-2 rounded-xl transition ${
+                refDragActive
+                  ? 'p-2.5 -m-2.5 bg-indigo-500/15 border-2 border-dashed border-indigo-400 shadow-lg shadow-indigo-500/15'
+                  : ''
+              }`}
+            >
               <div className="flex items-center justify-between">
                 <label className="text-xs font-medium text-slate-300">
                   {taskType === 'i2v'
                     ? isMiniMaxH3
                       ? '首帧 / 可选尾帧参考图（1~2 张：第1张首帧，第2张尾帧）'
-                      : '首帧驱动图片（必填）'
-                    : `参考图 / 待编辑原图（最多 ${maxRefAllowed} 张）`}
+                      : '首帧驱动图片（必填 · 支持拖入）'
+                    : `参考图 / 待编辑原图（最多 ${maxRefAllowed} 张 · 支持拖入）`}
                 </label>
                 <button
                   type="button"
@@ -427,6 +809,12 @@ export const CreationStudio: React.FC<Props> = ({
                   从云端作品库挑图
                 </button>
               </div>
+
+              {refDragActive && (
+                <div className="rounded-lg bg-indigo-500/20 border border-indigo-400/50 py-2 px-3 text-center text-xs font-medium text-indigo-100">
+                  松开鼠标即可上传图片作为参考图
+                </div>
+              )}
 
               <div className="grid grid-cols-3 gap-2">
                 {refAssets.map((asset) => (
@@ -451,10 +839,15 @@ export const CreationStudio: React.FC<Props> = ({
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
                     disabled={uploading}
-                    className="aspect-square rounded-xl border border-dashed border-white/15 hover:border-indigo-400/70 bg-white/[0.02] hover:bg-indigo-500/5 flex flex-col items-center justify-center gap-1.5 text-slate-400 hover:text-indigo-300 transition cursor-pointer"
+                    className={`aspect-square rounded-xl border border-dashed flex flex-col items-center justify-center gap-1 px-1 text-center transition cursor-pointer ${
+                      refDragActive
+                        ? 'border-indigo-400 bg-indigo-500/20 text-indigo-200'
+                        : 'border-white/15 hover:border-indigo-400/70 bg-white/[0.02] hover:bg-indigo-500/5 text-slate-400 hover:text-indigo-300'
+                    }`}
                   >
                     {uploading ? <Loader2 className="h-5 w-5 animate-spin" /> : <Upload className="h-5 w-5" />}
-                    <span className="text-[11px]">{uploading ? '上传中...' : '上传图片'}</span>
+                    <span className="text-[11px] leading-tight">{uploading ? '上传中...' : '点击或拖入'}</span>
+                    {!uploading && <span className="text-[9px] text-slate-500">支持拖拽/粘贴</span>}
                   </button>
                 )}
               </div>
@@ -596,6 +989,24 @@ export const CreationStudio: React.FC<Props> = ({
                   />
                 </div>
 
+                {taskType === 'i2i' && activeModel?.id === 'flux-schnell' && (
+                  <div>
+                    <div className="flex justify-between text-[11px] text-slate-400 mb-1">
+                      <span>重绘幅度 (Strength · 越小越贴近原图)</span>
+                      <span className="text-slate-200 tabular-nums">{i2iStrength.toFixed(2)}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.15}
+                      max={0.95}
+                      step={0.05}
+                      value={i2iStrength}
+                      onChange={(e) => setI2iStrength(Number(e.target.value))}
+                      className="w-full accent-indigo-500"
+                    />
+                  </div>
+                )}
+
                 {isVideo && (
                   <div className="grid grid-cols-2 gap-3">
                     <div>
@@ -693,14 +1104,30 @@ export const CreationStudio: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* RIGHT LIVE STAGE & FILMSTRIP */}
+      {/* RIGHT LIVE STAGE & ITERATIVE REFINEMENT + FILMSTRIP */}
       <div className="lg:col-span-7 xl:col-span-8 flex flex-col gap-4 min-h-[540px] lg:sticky lg:top-20">
-        {/* Stage Viewport */}
-        <div className="studio-glass rounded-2xl p-4 flex-1 flex flex-col min-h-[460px]">
-          <div className="flex items-center justify-between mb-3">
+        {/* Stage Viewport (Supports Desktop Drag-and-Drop Image to Refine Directly!) */}
+        <div
+          onDragEnter={handleCanvasDragEnter}
+          onDragOver={handleCanvasDragOver}
+          onDragLeave={handleCanvasDragLeave}
+          onDrop={handleCanvasDrop}
+          className={`studio-glass rounded-2xl p-4 flex-1 flex flex-col min-h-[460px] transition relative ${
+            canvasDragActive ? 'ring-2 ring-indigo-400 bg-indigo-500/[0.08]' : ''
+          }`}
+        >
+          <input
+            ref={refineFileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            className="hidden"
+            onChange={(e) => handleFilesSelected(e.target.files, { focusCanvasForRefine: true })}
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div className="flex items-center gap-2">
               <span className="text-sm font-semibold text-white">实时创作画布</span>
-              {activeStageJob && (
+              {activeStageJob ? (
                 <span
                   className={`text-[11px] px-2 py-0.5 rounded-full border ${
                     activeStageJob.status === 'completed'
@@ -711,72 +1138,124 @@ export const CreationStudio: React.FC<Props> = ({
                   }`}
                 >
                   {activeStageJob.status === 'completed'
-                    ? '已完成 · 已保存云端'
+                    ? currentChainIndex > 0
+                      ? `第 ${currentChainIndex} 轮优化完成 · 已存云端`
+                      : '已完成 · 已保存云端'
                     : activeStageJob.status === 'failed'
                       ? '执行失败'
                       : activeStageJob.stage_text}
                 </span>
-              )}
+              ) : activeStageAsset ? (
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-200 border border-indigo-400/30">
+                  {activeStageAsset.source === 'upload' ? '已导入本地底图 · 可直接持续优化' : '已载入云端底图 · 可直接持续优化'}
+                </span>
+              ) : null}
             </div>
 
-            {activeStageAsset && (
-              <div className="flex items-center gap-1.5">
-                {activeStageAsset.media_type === 'image' && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setCheckerBg((v) => !v)}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] border transition cursor-pointer ${
-                        checkerBg
-                          ? 'bg-white/15 border-white/25 text-white'
-                          : 'bg-white/5 border-white/10 text-slate-300 hover:bg-white/10'
-                      }`}
-                    >
-                      透明网格
-                    </button>
-                    {allowedTasks.includes('i2i') && (
-                      <button
-                        type="button"
-                        onClick={() => onSendToMode('i2i', activeStageAsset)}
-                        className="px-2.5 py-1 rounded-lg text-[11px] bg-indigo-500/20 hover:bg-indigo-500/35 text-indigo-200 border border-indigo-400/30 transition cursor-pointer"
-                      >
-                        发往图生图
-                      </button>
-                    )}
-                    {allowedTasks.includes('i2v') && (
-                      <button
-                        type="button"
-                        onClick={() => onSendToMode('i2v', activeStageAsset)}
-                        className="px-2.5 py-1 rounded-lg text-[11px] bg-sky-500/20 hover:bg-sky-500/35 text-sky-200 border border-sky-400/30 transition cursor-pointer"
-                      >
-                        图生视频
-                      </button>
-                    )}
-                  </>
-                )}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {allowedTasks.includes('i2i') && (
                 <button
                   type="button"
-                  onClick={() => onToggleFavorite(activeStageAsset.asset_id)}
-                  className={`p-1.5 rounded-lg border transition cursor-pointer ${
-                    activeStageAsset.favorite
-                      ? 'bg-rose-500/20 border-rose-500/40 text-rose-400'
-                      : 'bg-white/5 border-white/10 text-slate-300 hover:text-white'
-                  }`}
-                  title="收藏作品"
+                  disabled={uploading}
+                  onClick={() => refineFileInputRef.current?.click()}
+                  className="px-2.5 py-1 rounded-lg text-[11px] bg-white/5 hover:bg-indigo-500/20 text-slate-200 hover:text-indigo-200 border border-white/10 hover:border-indigo-400/35 flex items-center gap-1 transition cursor-pointer"
+                  title="上传或直接拖拽本地图片到画布上持续优化"
                 >
-                  <Heart className={`h-3.5 w-3.5 ${activeStageAsset.favorite ? 'fill-rose-400' : ''}`} />
+                  {uploading ? <Loader2 className="h-3 w-3 animate-spin" /> : <Upload className="h-3 w-3" />}
+                  拖入/选图精修
                 </button>
-                {allowDownload && (
-                  <a
-                    href={withAccessUrl(activeStageAsset.url)}
-                    download={activeStageAsset.filename}
-                    className="px-2.5 py-1 rounded-lg text-[11px] bg-white/10 hover:bg-white/20 text-white flex items-center gap-1 transition"
+              )}
+
+              {activeStageAsset && (
+                <>
+                  {activeStageAsset.media_type === 'image' && (
+                    <>
+                      {parentAsset && (
+                        <>
+                          <button
+                            type="button"
+                            onPointerDown={() => setPeekPrev(true)}
+                            onPointerUp={() => setPeekPrev(false)}
+                            onPointerLeave={() => setPeekPrev(false)}
+                            onPointerCancel={() => setPeekPrev(false)}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] border flex items-center gap-1 transition select-none cursor-pointer ${
+                              peekPrev
+                                ? 'bg-amber-500/25 border-amber-400/50 text-amber-100'
+                                : 'bg-white/5 border-white/10 text-slate-300 hover:bg-white/10'
+                            }`}
+                            title="按住查看优化前的上一版底图"
+                          >
+                            <Eye className="h-3 w-3" /> 按住看上一版
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCompareSplit((v) => !v)}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] border flex items-center gap-1 transition cursor-pointer ${
+                              compareSplit
+                                ? 'bg-indigo-500/25 border-indigo-400/50 text-indigo-100'
+                                : 'bg-white/5 border-white/10 text-slate-300 hover:bg-white/10'
+                            }`}
+                            title="左右滑杆对比优化前后细节"
+                          >
+                            <Columns2 className="h-3 w-3" /> 分屏对比
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setCheckerBg((v) => !v)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] border transition cursor-pointer ${
+                          checkerBg
+                            ? 'bg-white/15 border-white/25 text-white'
+                            : 'bg-white/5 border-white/10 text-slate-300 hover:bg-white/10'
+                        }`}
+                      >
+                        透明网格
+                      </button>
+                      {allowedTasks.includes('i2i') && (
+                        <button
+                          type="button"
+                          onClick={() => onSendToMode('i2i', activeStageAsset)}
+                          className="px-2.5 py-1 rounded-lg text-[11px] bg-indigo-500/20 hover:bg-indigo-500/35 text-indigo-200 border border-indigo-400/30 transition cursor-pointer"
+                        >
+                          发往图生图
+                        </button>
+                      )}
+                      {allowedTasks.includes('i2v') && (
+                        <button
+                          type="button"
+                          onClick={() => onSendToMode('i2v', activeStageAsset)}
+                          className="px-2.5 py-1 rounded-lg text-[11px] bg-sky-500/20 hover:bg-sky-500/35 text-sky-200 border border-sky-400/30 transition cursor-pointer"
+                        >
+                          图生视频
+                        </button>
+                      )}
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onToggleFavorite(activeStageAsset.asset_id)}
+                    className={`p-1.5 rounded-lg border transition cursor-pointer ${
+                      activeStageAsset.favorite
+                        ? 'bg-rose-500/20 border-rose-500/40 text-rose-400'
+                        : 'bg-white/5 border-white/10 text-slate-300 hover:text-white'
+                    }`}
+                    title="收藏作品"
                   >
-                    <Download className="h-3.5 w-3.5" /> 下载
-                  </a>
-                )}
-              </div>
-            )}
+                    <Heart className={`h-3.5 w-3.5 ${activeStageAsset.favorite ? 'fill-rose-400' : ''}`} />
+                  </button>
+                  {allowDownload && (
+                    <a
+                      href={withAccessUrl(activeStageAsset.url)}
+                      download={activeStageAsset.filename}
+                      className="px-2.5 py-1 rounded-lg text-[11px] bg-white/10 hover:bg-white/20 text-white flex items-center gap-1 transition"
+                    >
+                      <Download className="h-3.5 w-3.5" /> 下载
+                    </a>
+                  )}
+                </>
+              )}
+            </div>
           </div>
 
           {/* Canvas Body */}
@@ -785,6 +1264,14 @@ export const CreationStudio: React.FC<Props> = ({
               checkerBg ? 'checkerboard-bg' : 'bg-[#07090e]'
             }`}
           >
+            {canvasDragActive && (
+              <div className="absolute inset-0 z-20 bg-indigo-950/80 backdrop-blur-sm border-2 border-dashed border-indigo-400 rounded-xl flex flex-col items-center justify-center gap-2 text-center p-6 pointer-events-none">
+                <Upload className="h-10 w-10 text-indigo-300 animate-bounce" />
+                <div className="text-base font-semibold text-white">松手导入图片到画布</div>
+                <div className="text-xs text-indigo-200">自动上传并开启「基于此图持续优化」多轮精修模式</div>
+              </div>
+            )}
+
             {activeStageJob && ['queued', 'claimed', 'loading_model', 'running', 'uploading'].includes(activeStageJob.status) ? (() => {
               const loadingWorker = onlineWorkers.find((w) => w.status === 'loading')
               const failedWorker = onlineWorkers.find((w) => w.status === 'error')
@@ -856,22 +1343,66 @@ export const CreationStudio: React.FC<Props> = ({
                   loop
                   className="max-h-[560px] max-w-full rounded-lg shadow-2xl"
                 />
+              ) : compareSplit && parentAsset ? (
+                <div className="relative inline-block max-h-[560px] max-w-full select-none overflow-hidden rounded-lg shadow-2xl">
+                  <img
+                    src={withAccessUrl(activeStageAsset.url)}
+                    alt="当前优化版"
+                    className="block max-h-[560px] max-w-full object-contain pointer-events-none"
+                  />
+                  <img
+                    src={withAccessUrl(parentAsset.url)}
+                    alt="上一版"
+                    style={{ clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}
+                    className="absolute inset-0 w-full h-full object-contain pointer-events-none"
+                  />
+                  <div
+                    style={{ left: `${splitPct}%` }}
+                    className="absolute inset-y-0 w-0.5 bg-white shadow-[0_0_10px_rgba(255,255,255,0.9)] pointer-events-none"
+                  >
+                    <div className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-7 h-7 rounded-full bg-slate-900/90 border border-white/80 flex items-center justify-center text-white shadow-lg">
+                      <Columns2 className="h-3.5 w-3.5" />
+                    </div>
+                  </div>
+                  <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-md bg-black/70 text-[10px] text-amber-200 border border-amber-400/30 pointer-events-none">
+                    上一版
+                  </span>
+                  <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-md bg-black/70 text-[10px] text-emerald-200 border border-emerald-400/30 pointer-events-none">
+                    当前优化版
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={splitPct}
+                    onChange={(e) => setSplitPct(Number(e.target.value))}
+                    aria-label="对比滑杆"
+                    className="absolute inset-0 w-full h-full opacity-0 cursor-ew-resize"
+                  />
+                </div>
               ) : (
-                <img
-                  key={activeStageAsset.asset_id}
-                  src={withAccessUrl(activeStageAsset.url)}
-                  alt={activeStageAsset.prompt || activeStageAsset.filename}
-                  className="max-h-[560px] max-w-full object-contain rounded-lg shadow-2xl"
-                />
+                <div className="relative inline-flex items-center justify-center max-h-[560px] max-w-full">
+                  <img
+                    key={peekPrev && parentAsset ? parentAsset.asset_id : activeStageAsset.asset_id}
+                    src={withAccessUrl(peekPrev && parentAsset ? parentAsset.url : activeStageAsset.url)}
+                    alt={activeStageAsset.prompt || activeStageAsset.filename}
+                    className="max-h-[560px] max-w-full object-contain rounded-lg shadow-2xl"
+                  />
+                  {peekPrev && parentAsset && (
+                    <span className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-amber-500/90 text-slate-950 font-semibold text-[11px] shadow-lg">
+                      正在预览上一版底图（松手恢复当前版）
+                    </span>
+                  )}
+                </div>
               )
             ) : (
               <div className="text-center px-6 py-12 space-y-3">
                 <div className="mx-auto w-14 h-14 rounded-2xl bg-gradient-to-br from-indigo-500/20 to-sky-500/15 border border-white/10 flex items-center justify-center">
                   <Sparkles className="h-6 w-6 text-indigo-300" />
                 </div>
-                <div className="text-base font-medium text-slate-200">选择创作模式与模型，立即开始创作</div>
+                <div className="text-base font-medium text-slate-200">选择创作模式与模型，或直接拖入本地图片开始精修</div>
                 <p className="text-xs text-slate-400 max-w-sm mx-auto leading-relaxed">
-                  支持文生图、多图编辑、文生视频与图生视频，所有成品自动保存至云端作品库。
+                  支持文生图、多轮持续精修、文生视频与图生视频；电脑端可将本地图片直接拖拽至此画布立即编辑。
                 </p>
               </div>
             )}
@@ -885,10 +1416,176 @@ export const CreationStudio: React.FC<Props> = ({
               </div>
               <div className="shrink-0 tabular-nums">
                 {activeStageAsset.width && activeStageAsset.height ? `${activeStageAsset.width}×${activeStageAsset.height}` : ''}
-                {' · 已存云端'}
+                {activeStageAsset.source === 'upload' ? ' · 已上传待优化' : ' · 已存云端'}
               </div>
             </div>
           )}
+
+          {/* Version Lineage Strip (V0 -> V1 -> V2 -> ...) */}
+          {refineChain.length > 1 && (
+            <div className="mt-3 pt-3 border-t border-white/[0.07] space-y-2">
+              <div className="flex items-center justify-between text-[11px] text-slate-400">
+                <span className="flex items-center gap-1.5 text-slate-300 font-medium">
+                  <History className="h-3.5 w-3.5 text-indigo-400" />
+                  持续优化版本链（共 {refineChain.length} 版 · 点击任意版本回溯或分叉优化）
+                </span>
+                <span className="tabular-nums text-indigo-300">
+                  当前：第 {Math.max(0, currentChainIndex)} 版{currentChainIndex === 0 ? '（原图）' : ''}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                {refineChain.map((node, idx) => {
+                  const isCur = idx === currentChainIndex
+                  return (
+                    <button
+                      key={node.asset.asset_id}
+                      type="button"
+                      onClick={() => {
+                        setCompareSplit(false)
+                        setPeekPrev(false)
+                        onClearStageFocusAsset?.()
+                        if (node.job) {
+                          setSelectedAssetId(null)
+                          setSelectedJobId(node.job.job_id)
+                        } else {
+                          setSelectedAssetId(node.asset.asset_id)
+                          setSelectedJobId(null)
+                        }
+                      }}
+                      className={`shrink-0 flex items-center gap-2 pr-2.5 pl-1.5 py-1 rounded-xl border text-left transition cursor-pointer ${
+                        isCur
+                          ? 'bg-indigo-500/20 border-indigo-400/60 text-white'
+                          : 'bg-white/[0.03] border-white/10 text-slate-300 hover:bg-white/[0.08]'
+                      }`}
+                      title={node.instruction}
+                    >
+                      <img
+                        src={withAccessUrl(node.asset.url)}
+                        alt={`V${idx}`}
+                        className="w-8 h-8 rounded-lg object-cover shrink-0 bg-black/50"
+                      />
+                      <div className="min-w-0 max-w-[120px]">
+                        <div className="text-[11px] font-semibold leading-tight">
+                          {idx === 0 ? 'V0 原图' : `V${idx} 精修`}
+                        </div>
+                        <div className="text-[10px] text-slate-400 truncate mt-0.5">{node.instruction}</div>
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Inline Continuous Iterative Refinement Panel */}
+          {activeStageAsset &&
+            activeStageAsset.media_type === 'image' &&
+            allowedTasks.includes('i2i') &&
+            !(activeStageJob && ['queued', 'claimed', 'loading_model', 'running', 'uploading'].includes(activeStageJob.status)) && (
+              <div className="mt-3 pt-3 border-t border-indigo-500/20 bg-indigo-500/[0.04] -mx-4 -mb-4 px-4 pb-4 rounded-b-2xl space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                      <Wand2 className="h-3.5 w-3.5 text-indigo-400" />
+                      基于当前图持续优化
+                    </span>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-200 border border-indigo-400/30 tabular-nums">
+                      {currentChainIndex > 0
+                        ? `第 ${currentChainIndex} 轮 → 第 ${currentChainIndex + 1} 轮`
+                        : '原图 → 第 1 轮精修'}
+                    </span>
+                    <span className="text-[10px] text-slate-400 tabular-nums">
+                      保持尺寸 {alignedRefineSize.width}×{alignedRefineSize.height}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {i2iModels.length > 1 && (
+                      <select
+                        value={effectiveRefineModel?.id || ''}
+                        onChange={(e) => setRefineModelId(e.target.value)}
+                        className="bg-[#0d111b] border border-white/10 rounded-lg px-2 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-indigo-400"
+                        title="选择精修模型"
+                      >
+                        {i2iModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.short_name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    {effectiveRefineModel?.id === 'flux-schnell' ? (
+                      <label className="flex items-center gap-1.5 text-[11px] text-slate-300">
+                        <span>重绘幅度</span>
+                        <input
+                          type="range"
+                          min={0.15}
+                          max={0.9}
+                          step={0.05}
+                          value={refineStrength}
+                          onChange={(e) => setRefineStrength(Number(e.target.value))}
+                          className="w-20 accent-indigo-400"
+                        />
+                        <span className="tabular-nums text-indigo-300 w-7">{refineStrength.toFixed(2)}</span>
+                      </label>
+                    ) : (
+                      <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={refineKeepSubject}
+                          onChange={(e) => setRefineKeepSubject(e.target.checked)}
+                          className="accent-indigo-400 rounded"
+                        />
+                        自动保持主体与构图
+                      </label>
+                    )}
+                  </div>
+                </div>
+
+                {/* Quick one-click refinement chips */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {QUICK_REFINE_CHIPS.map((chip) => (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() => handleAppendQuickRefine(chip)}
+                      className="px-2 py-0.5 rounded-full bg-white/[0.05] hover:bg-indigo-500/25 text-[11px] text-slate-300 hover:text-indigo-100 border border-white/10 hover:border-indigo-400/40 transition cursor-pointer"
+                    >
+                      + {chip}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Inline prompt + submit */}
+                <div className="flex items-end gap-2">
+                  <textarea
+                    ref={refineInputRef}
+                    value={refineInstruction}
+                    onChange={(e) => setRefineInstruction(e.target.value)}
+                    onPaste={(e) => handlePasteImage(e, true)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault()
+                        void handleIterativeRefine()
+                      }
+                    }}
+                    rows={2}
+                    placeholder="直接输入想在这张图上继续修改的内容（例如：把背景换成夕阳海滩、光线更通透、衣服改成黑色风衣），按 Enter 立即优化，完成后自动接力下一轮..."
+                    className="flex-1 bg-[#0b0f18] border border-white/15 focus:border-indigo-400 rounded-xl px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none resize-none leading-relaxed"
+                  />
+                  <button
+                    type="button"
+                    disabled={refining || onlineWorkers.length === 0 || !refineInstruction.trim()}
+                    onClick={() => void handleIterativeRefine()}
+                    className="shrink-0 h-[56px] px-4 rounded-xl bg-gradient-to-r from-indigo-500 via-violet-500 to-sky-500 hover:brightness-110 disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-semibold shadow-lg shadow-indigo-500/20 flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    {refining ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                    <span>继续优化</span>
+                  </button>
+                </div>
+              </div>
+            )}
         </div>
 
         {/* Bottom Session Queue & Filmstrip */}
@@ -912,7 +1609,13 @@ export const CreationStudio: React.FC<Props> = ({
                   <button
                     key={j.job_id}
                     type="button"
-                    onClick={() => setSelectedJobId(j.job_id)}
+                    onClick={() => {
+                      setSelectedAssetId(null)
+                      onClearStageFocusAsset?.()
+                      setCompareSplit(false)
+                      setPeekPrev(false)
+                      setSelectedJobId(j.job_id)
+                    }}
                     className={`shrink-0 w-36 rounded-xl overflow-hidden border text-left transition cursor-pointer ${
                       active ? 'border-indigo-400 ring-1 ring-indigo-400/50 bg-indigo-500/10' : 'border-white/10 bg-[#0c101a] hover:border-white/25'
                     }`}
