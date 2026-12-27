@@ -113,15 +113,17 @@ KNOWN_MODELS: dict[str, dict[str, Any]] = {
     "minimax-h3": {
         "pipeline_kind": "minimax_h3",
         "repo_id": "MiniMaxAI/MiniMax-H3",
-        "est_headless_gb": 134.1,
-        "extra_repo_id": None,
+        # Skip official censored 62.1GB text_encoder/*; pull full 64-layer abliterated Qwen3-VL-32B instead!
+        # (MiniMaxH3 encoders.py requires num_hidden_layers > 50 so 50-layer truncated encoders fail pre-norm check.)
+        "est_headless_gb": 72.0,
+        "extra_repo_id": "huihui-ai/Huihui-Qwen3-VL-32B-Instruct-abliterated",
+        "extra_est_gb": 62.1,
         "local_dir_name": "MiniMax-H3",
-        "extra_dir_name": None,
+        "extra_dir_name": "Huihui-Qwen3-VL-32B-Instruct-abliterated",
         "allow_patterns": [
             "model_index.json",
             "modular_model_index.json",
             "transformer/*",
-            "text_encoder/*",
             "vae/*",
             "audio_vae/*",
             "tokenizer/*",
@@ -683,7 +685,7 @@ class PrismColabWorker:
     def _ensure_local_disk_space(
         self,
         needed_gb: float,
-        protect_dir_name: str,
+        protect_dir_names: set[str],
         report_fn=None,
     ) -> None:
         """Evict oldest cached model folders from ephemeral /content/prism_models_ssd when disk is tight."""
@@ -698,7 +700,7 @@ class PrismColabWorker:
         candidates = [
             p
             for p in LOCAL_SSD_ROOT.iterdir()
-            if p.is_dir() and p.name != protect_dir_name
+            if p.is_dir() and p.name not in protect_dir_names
         ]
         candidates.sort(key=lambda p: p.stat().st_mtime)
         for old_dir in candidates:
@@ -733,6 +735,7 @@ class PrismColabWorker:
         allow_patterns: list[str] | None = None,
         ignore_patterns: list[str] | None = None,
         skip_drive_subdirs: set[str] | None = None,
+        protect_dir_names: set[str] | None = None,
         est_gb: float = 0.0,
         report_fn=None,
     ) -> Path:
@@ -754,7 +757,8 @@ class PrismColabWorker:
         existing_gb = dir_size_bytes(local_dest) / (1024**3) if local_dest.exists() else 0.0
         remaining_gb = max(0.0, est_gb - existing_gb)
         if remaining_gb > 2.0:
-            self._ensure_local_disk_space(remaining_gb, local_dir_name, report_fn=report_fn)
+            protected = {local_dir_name} | (protect_dir_names or set())
+            self._ensure_local_disk_space(remaining_gb, protected, report_fn=report_fn)
 
         # Headless mode: HuggingFace Rust Xet (300-1000 MB/s on GCP) FIRST — 10x faster than Drive REST API (~45 MB/s)!
         try:
@@ -979,15 +983,32 @@ class PrismColabWorker:
             ram_gb = (hw.get("ram_total_mb") or 0) / 1024.0
             if 0 < vram_gb < 22.0:
                 raise RuntimeError(
-                    f"当前显卡仅 {vram_gb:.1f} GB，MiniMax-H3 音画同步视频模型需要 A100（推荐 80GB，40GB 走 INT8 流式卸载）。请切换到 A100 节点。"
+                    f"当前显卡仅 {vram_gb:.1f} GB，MiniMax-H3 去审查音画视频模型需要 A100（推荐 80GB，40GB 走 INT8 流式卸载）。请切换到 A100 节点。"
                 )
 
+            # Pull full 64-layer abliterated Qwen3-VL-32B conditioner (protecting MiniMax-H3 dir from disk eviction!)
+            te_dir = self._ensure_weight_dir(
+                spec["extra_dir_name"],
+                spec["extra_repo_id"],
+                protect_dir_names={spec["local_dir_name"]},
+                est_gb=float(spec.get("extra_est_gb") or 62.1),
+                report_fn=lambda m: _say(f"去审查编码器 · {m}", 42),
+            )
             base_str = str(base_load_dir)
+            te_str = str(te_dir)
+
             if vram_gb >= 68.0 and ram_gb >= 120.0:
-                # Official A100-80GB / H100 recipe: full BF16 with ComponentsManager auto CPU offload
-                _say("正在按 A100-80GB 官方 BF16 动态卸载方案加载 MiniMax-H3（音画同步）...", 55)
+                # Official A100-80GB / H100 recipe: full BF16 with ComponentsManager auto CPU offload + abliterated 64L encoder
+                _say("正在按 A100-80GB BF16 加载去审查 64 层 Qwen3-VL-32B 文本编码器...", 54)
                 manager = ComponentsManager()
                 pipe = ModularPipeline.from_pretrained(base_str, components_manager=manager, local_files_only=True)
+                text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
+                    te_str,
+                    torch_dtype=torch.bfloat16,
+                    local_files_only=True,
+                )
+                pipe.update_components(text_encoder=text_encoder)
+                _say("正在加载 MiniMax-H3 视频主干与 32kHz 音频 VAE（BF16 动态卸载）...", 72)
                 pipe.load_components(
                     workflow="fl2va",
                     pretrained_model_name_or_path=base_str,
@@ -997,7 +1018,7 @@ class PrismColabWorker:
                 manager.enable_auto_cpu_offload(device="cuda", memory_reserve_margin="12GB")
                 self.components_manager = manager
                 self.pipe = pipe
-                _say("MiniMax-H3 已就绪（模式：A100-80GB BF16 动态卸载）", 100)
+                _say("MiniMax-H3 去审查版已就绪（模式：A100-80GB BF16 动态卸载）", 100)
             else:
                 # Official low-VRAM / A100-40GB (~85 GB RAM) recipe: INT8 TorchAO + streamed block-level group offloading,
                 # with 4-bit NF4 fallback when host RAM is tighter or torchao is unavailable.
@@ -1033,10 +1054,9 @@ class PrismColabWorker:
                             low_cpu_mem_usage=False,
                             local_files_only=True,
                         )
-                        _say("正在按 INT8 量化加载 MiniMax-H3 Qwen3-VL 条件编码器 (32B)...", 70)
+                        _say("正在按 INT8 量化加载去审查 64 层 Qwen3-VL 条件编码器 (32B)...", 70)
                         text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
-                            base_str,
-                            subfolder="text_encoder",
+                            te_str,
                             torch_dtype=torch.bfloat16,
                             quantization_config=TransformersTorchAoConfig(
                                 Int8WeightOnlyConfig(version=2),
@@ -1051,7 +1071,7 @@ class PrismColabWorker:
                         )
                         pipe.update_components(transformer=transformer, text_encoder=text_encoder)
                         loaded_quant = True
-                        quant_mode_label = "INT8 流式分块卸载"
+                        quant_mode_label = "去审查 INT8 流式分块卸载"
                     except Exception as exc:
                         print(f"[PrismWorker] MiniMax-H3 TorchAO INT8 加载失败，回退至 4-bit NF4：{exc}")
 
@@ -1072,10 +1092,9 @@ class PrismColabWorker:
                         torch_dtype=torch.bfloat16,
                         local_files_only=True,
                     )
-                    _say("正在按 4-bit NF4 压缩加载 MiniMax-H3 Qwen3-VL 条件编码器...", 72)
+                    _say("正在按 4-bit NF4 压缩加载去审查 64 层 Qwen3-VL 条件编码器...", 72)
                     text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
-                        base_str,
-                        subfolder="text_encoder",
+                        te_str,
                         quantization_config=TfBnbConfig(
                             load_in_4bit=True,
                             bnb_4bit_quant_type="nf4",
@@ -1086,7 +1105,7 @@ class PrismColabWorker:
                         local_files_only=True,
                     )
                     pipe.update_components(transformer=transformer, text_encoder=text_encoder)
-                    quant_mode_label = "4-bit NF4 压缩卸载"
+                    quant_mode_label = "去审查 4-bit NF4 压缩卸载"
 
                 _say("正在组装 MiniMax-H3 视频/音频 VAE 与流式卸载通道...", 86)
                 pipe.load_components(
@@ -1098,7 +1117,7 @@ class PrismColabWorker:
                 pipe.transformer.requires_grad_(False)
                 pipe.text_encoder.requires_grad_(False)
 
-                use_stream = quant_mode_label.startswith("INT8")
+                use_stream = "INT8" in quant_mode_label
                 offload_kw = dict(
                     onload_device=torch.device("cuda"),
                     offload_device=torch.device("cpu"),
@@ -1124,7 +1143,7 @@ class PrismColabWorker:
                     )
                     pipe.audio_vae.to("cuda")
                 self.pipe = pipe
-                _say(f"MiniMax-H3 已就绪（模式：{quant_mode_label}）", 100)
+                _say(f"MiniMax-H3 去审查版已就绪（模式：{quant_mode_label}）", 100)
 
         elif kind == "llm_chat":
             import torch

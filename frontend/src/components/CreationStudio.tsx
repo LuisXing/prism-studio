@@ -403,7 +403,7 @@ export const CreationStudio: React.FC<Props> = ({
 
           {isMiniMaxH3 && (
             <div className="rounded-xl bg-amber-500/[0.08] border border-amber-400/25 px-3 py-2 text-[11px] text-amber-100/90 leading-relaxed">
-              <span className="font-semibold text-amber-300">🔊 MiniMax-H3 音画同步模式</span>：单次生成 24fps 画面 + 原生 32kHz 立体声对白/音效（可在描述中写台词、环境声与配乐）。需选择 <span className="font-medium text-white">A100</span> 显卡，首次拉取约 134 GB（约 5–7 分钟，会自动腾出临时盘缓存）。
+              <span className="font-semibold text-amber-300">🔊 MiniMax-H3 去审查音画模式</span>：已内置完整 64 层去审查 Qwen3-VL-32B 文本编码器，单次同步生成 24fps 画面 + 原生 32kHz 立体声对白/音效。需选择 <span className="font-medium text-white">A100</span> 显卡，首次拉取约 134 GB（约 5–7 分钟，会自动清理旧临时缓存防爆盘）。
             </div>
           )}
 
