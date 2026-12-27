@@ -88,6 +88,24 @@ KNOWN_MODELS: dict[str, dict[str, Any]] = {
         "local_dir_name": "Wan2.1-I2V-14B-480P-Diffusers",
         "extra_dir_name": None,
     },
+    "qwen3-8b-uncensored": {
+        "pipeline_kind": "llm_chat",
+        "llm_tier": "standard",
+        "repo_id": "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
+        "est_headless_gb": 16.4,
+        "extra_repo_id": None,
+        "local_dir_name": "Huihui-Qwen3-8B-abliterated-v2",
+        "extra_dir_name": None,
+    },
+    "qwen3.8-27b-uncensored": {
+        "pipeline_kind": "llm_chat",
+        "llm_tier": "flagship",
+        "repo_id": "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+        "est_headless_gb": 55.6,
+        "extra_repo_id": None,
+        "local_dir_name": "Huihui-Qwen3.8-27B-abliterated",
+        "extra_dir_name": None,
+    },
 }
 
 
@@ -433,6 +451,8 @@ class PrismColabWorker:
         self.loaded_pipeline_kind: str | None = None
         self.pipe: Any = None
         self.aux_pipe: Any = None  # e.g., I2V variant when LTX supports both
+        self.llm_tokenizer: Any = None
+        self.llm_precision_mode: str = ""
         self.status = "online"
         self.status_message = "就绪，等待前端任务"
         self.current_job_id: str | None = None
@@ -446,7 +466,7 @@ class PrismColabWorker:
             **hw,
             "loaded_model_id": self.loaded_model_id,
             "installed_models": scan_installed_models(),
-            "supported_tasks": ["t2i", "i2i", "t2v", "i2v"],
+            "supported_tasks": ["t2i", "i2i", "t2v", "i2v", "chat"],
             "status": self.status,
             "status_message": self.status_message,
             "current_job_id": self.current_job_id,
@@ -464,6 +484,10 @@ class PrismColabWorker:
         if self.aux_pipe is not None:
             del self.aux_pipe
             self.aux_pipe = None
+        if self.llm_tokenizer is not None:
+            del self.llm_tokenizer
+            self.llm_tokenizer = None
+        self.llm_precision_mode = ""
         self.loaded_model_id = None
         self.loaded_pipeline_kind = None
         gc.collect()
@@ -765,6 +789,89 @@ class PrismColabWorker:
             mode = _apply_vram_placement(pipe, vram_mb, prefer_full_gpu_gb=36.0)
             self.pipe = pipe
             _say(f"LTX-Video 已就绪（模式：{mode}）", 100)
+
+        elif kind == "llm_chat":
+            import torch
+            from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+            vram_gb = vram_mb / 1024.0
+            is_flagship = spec.get("llm_tier") == "flagship"
+
+            # Smart VRAM-adaptive quantization matching T4 / L4 / A100-40GB / A100-80GB
+            quant_cfg = None
+            precision_label = "BF16 整卡全速"
+            if is_flagship:
+                if vram_gb >= 68.0:
+                    quant_cfg = None
+                    precision_label = "BF16 满血整卡"
+                elif vram_gb >= 35.0:
+                    quant_cfg = BitsAndBytesConfig(load_in_8bit=True)
+                    precision_label = "8-bit 整卡量化"
+                elif vram_gb >= 20.0:
+                    quant_cfg = BitsAndBytesConfig(
+                        load_in_4bit=True,
+                        bnb_4bit_quant_type="nf4",
+                        bnb_4bit_compute_dtype=torch.bfloat16,
+                        bnb_4bit_use_double_quant=True,
+                    )
+                    precision_label = "4-bit NF4 压缩"
+                else:
+                    raise RuntimeError(
+                        f"当前显卡仅 {vram_gb:.1f} GB（如 T4 16GB），旗舰 27B 模型最低需 L4 (24GB) 或 A100；请切换为标准档 Qwen3-8B。"
+                    )
+            else:
+                # Standard 8B tier: BF16 on >=28GB (A100), 8-bit on L4 24GB, 4-bit NF4 on T4 16GB
+                if vram_gb >= 28.0:
+                    quant_cfg = None
+                    precision_label = "BF16 整卡全速"
+                elif vram_gb >= 20.0:
+                    quant_cfg = BitsAndBytesConfig(load_in_8bit=True)
+                    precision_label = "8-bit 高速量化"
+                else:
+                    quant_cfg = BitsAndBytesConfig(
+                        load_in_4bit=True,
+                        bnb_4bit_quant_type="nf4",
+                        bnb_4bit_compute_dtype=torch.float16,
+                        bnb_4bit_use_double_quant=True,
+                    )
+                    precision_label = "4-bit NF4 轻量加速"
+
+            _say(f"正在加载分词器与 {model_id}（{precision_label}）...", 55)
+            tokenizer = AutoTokenizer.from_pretrained(str(base_load_dir), local_files_only=True)
+            if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
+                tokenizer.pad_token_id = tokenizer.eos_token_id
+
+            load_kwargs: dict[str, Any] = {
+                "local_files_only": True,
+                "device_map": "auto",
+                "low_cpu_mem_usage": True,
+            }
+            if quant_cfg is not None:
+                load_kwargs["quantization_config"] = quant_cfg
+                load_kwargs["torch_dtype"] = torch.bfloat16 if vram_gb >= 20.0 else torch.float16
+            else:
+                load_kwargs["torch_dtype"] = torch.bfloat16
+
+            try:
+                llm_model = AutoModelForCausalLM.from_pretrained(str(base_load_dir), **load_kwargs)
+            except Exception as exc:
+                # Support multimodal-backbone models like Qwen3_5ForConditionalGeneration seamlessly
+                try:
+                    from transformers import AutoModelForImageTextToText
+
+                    llm_model = AutoModelForImageTextToText.from_pretrained(str(base_load_dir), **load_kwargs)
+                except Exception:
+                    from transformers import AutoModel
+
+                    llm_model = AutoModel.from_pretrained(str(base_load_dir), **load_kwargs)
+                    if not hasattr(llm_model, "generate"):
+                        raise exc
+
+            llm_model.eval()
+            self.pipe = llm_model
+            self.llm_tokenizer = tokenizer
+            self.llm_precision_mode = precision_label
+            _say(f"{model_id} 已就绪（{precision_label}）", 100)
         else:
             raise RuntimeError(f"暂未实现的管道类型：{kind}")
 
@@ -897,28 +1004,133 @@ class PrismColabWorker:
                     ),
                 )
 
-            width = int(params.get("width") or 1024)
-            height = int(params.get("height") or 1024)
-            steps = int(params.get("steps") or 36)
-            cfg_scale = float(params.get("cfg_scale") or 4.0)
-            seed = int(params.get("seed") or 42)
-            gen_device = "cuda" if torch.cuda.is_available() else "cpu"
-            generator = torch.Generator(device=gen_device).manual_seed(seed)
+            # 2. Execute LLM Chat, Image, or Video Pipeline
+            if task_type == "chat":
+                from transformers import TextIteratorStreamer
 
-            self._report_job_progress(job_id, "running", 38, f"开始 GPU 推理（{width}×{height}，{steps} 步）")
+                messages_in = list(params.get("messages") or [])
+                system_prompt = str(params.get("system_prompt") or "").strip()
+                chat_msgs: list[dict[str, str]] = []
+                if system_prompt:
+                    chat_msgs.append({"role": "system", "content": system_prompt})
+                for m in messages_in[-20:]:
+                    role = str(m.get("role") or "user")
+                    content = str(m.get("content") or "").strip()
+                    if role in ("user", "assistant") and content:
+                        chat_msgs.append({"role": role, "content": content})
+                if not chat_msgs or chat_msgs[-1]["role"] != "user":
+                    chat_msgs.append({"role": "user", "content": job["prompt"]})
 
-            def _step_callback(_pipe, step_idx, _timestep, cb_kwargs):
-                pct = 38 + int(((step_idx + 1) / max(1, steps)) * 52)
-                self._report_job_progress(
-                    job_id, "running", min(92, pct), f"GPU 正在采样推理：第 {step_idx + 1} / {steps} 步"
+                max_new_tokens = max(64, min(4096, int(params.get("max_new_tokens") or 1024)))
+                temperature = max(0.05, min(1.5, float(params.get("temperature") or 0.7)))
+                top_p = max(0.1, min(1.0, float(params.get("top_p") or 0.9)))
+                enable_thinking = bool(params.get("enable_thinking", False))
+
+                tok = self.llm_tokenizer
+                try:
+                    prompt_text = tok.apply_chat_template(
+                        chat_msgs,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        enable_thinking=enable_thinking,
+                    )
+                except TypeError:
+                    prompt_text = tok.apply_chat_template(
+                        chat_msgs,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+
+                model_inputs = tok(prompt_text, return_tensors="pt")
+                target_dev = getattr(self.pipe, "device", None)
+                if target_dev is None or str(target_dev) == "meta":
+                    target_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+                model_inputs = {k: v.to(target_dev) for k, v in model_inputs.items()}
+
+                streamer = TextIteratorStreamer(tok, skip_prompt=True, skip_special_tokens=True)
+                gen_kwargs = {
+                    **model_inputs,
+                    "max_new_tokens": max_new_tokens,
+                    "do_sample": temperature > 0.08,
+                    "temperature": temperature,
+                    "top_p": top_p,
+                    "pad_token_id": tok.pad_token_id or tok.eos_token_id,
+                    "streamer": streamer,
+                }
+
+                self._report_job_progress(job_id, "running", 40, "大模型正在思考并流式生成回复...")
+                t0 = time.time()
+                gen_err: list[Exception] = []
+
+                def _run_gen() -> None:
+                    try:
+                        with torch.inference_mode():
+                            self.pipe.generate(**gen_kwargs)
+                    except Exception as e:
+                        gen_err.append(e)
+
+                t_gen = threading.Thread(target=_run_gen, daemon=True)
+                t_gen.start()
+
+                chunks: list[str] = []
+                last_push = 0.0
+                for piece in streamer:
+                    chunks.append(piece)
+                    now = time.time()
+                    if now - last_push >= 1.0:
+                        partial = "".join(chunks)
+                        pct = min(94, 42 + int((len(partial) / max(1, max_new_tokens * 2.2)) * 50))
+                        preview = partial[-180:].replace("\n", " ")
+                        self._report_job_progress(job_id, "running", pct, f"生成中：{preview}")
+                        last_push = now
+                t_gen.join()
+                if gen_err:
+                    raise gen_err[0]
+
+                full_raw = "".join(chunks).strip()
+                elapsed = max(0.1, time.time() - t0)
+                thinking_text = ""
+                response_text = full_raw
+                if "</think>" in full_raw:
+                    parts = full_raw.split("</think>", 1)
+                    thinking_text = parts[0].replace("<think>", "").strip()
+                    response_text = parts[1].strip()
+
+                out_tok_count = len(tok.encode(full_raw, add_special_tokens=False)) if full_raw else 0
+                hw_now = probe_gpu_stats()
+                resp = self.session.post(
+                    f"{self.base_url}/api/worker/jobs/{job_id}/text-result",
+                    json={
+                        "response_text": response_text or "(空回复)",
+                        "thinking_text": thinking_text,
+                        "tokens_generated": out_tok_count,
+                        "tokens_per_sec": round(out_tok_count / elapsed, 1),
+                        "precision_mode": self.llm_precision_mode,
+                        "gpu_name": hw_now.get("gpu_name") or "",
+                    },
+                    timeout=30,
                 )
-                return cb_kwargs
+                resp.raise_for_status()
 
-            month_dir = active_outputs_root() / dt.datetime.now().strftime("%Y-%m")
-            month_dir.mkdir(parents=True, exist_ok=True)
+            elif task_type in ("t2i", "i2i"):
+                width = int(params.get("width") or 1024)
+                height = int(params.get("height") or 1024)
+                steps = int(params.get("steps") or 36)
+                cfg_scale = float(params.get("cfg_scale") or 4.0)
+                seed = int(params.get("seed") or 42)
+                gen_device = "cuda" if torch.cuda.is_available() else "cpu"
+                generator = torch.Generator(device=gen_device).manual_seed(seed)
+                self._report_job_progress(job_id, "running", 38, f"开始 GPU 推理（{width}×{height}，{steps} 步）")
 
-            # 2. Execute Image or Video Pipeline
-            if task_type in ("t2i", "i2i"):
+                def _step_callback(_pipe, step_idx, _timestep, cb_kwargs):
+                    pct = 38 + int(((step_idx + 1) / max(1, steps)) * 52)
+                    self._report_job_progress(
+                        job_id, "running", min(92, pct), f"GPU 正在采样推理：第 {step_idx + 1} / {steps} 步"
+                    )
+                    return cb_kwargs
+
+                month_dir = active_outputs_root() / dt.datetime.now().strftime("%Y-%m")
+                month_dir.mkdir(parents=True, exist_ok=True)
                 input_imgs = self._load_input_images(job) if task_type == "i2i" else []
                 call_kwargs: dict[str, Any] = {
                     "prompt": job["prompt"],
@@ -963,6 +1175,25 @@ class PrismColabWorker:
             else:
                 # Video T2V / I2V
                 from diffusers.utils import export_to_video
+
+                width = int(params.get("width") or 832)
+                height = int(params.get("height") or 480)
+                steps = int(params.get("steps") or 30)
+                cfg_scale = float(params.get("cfg_scale") or 4.0)
+                seed = int(params.get("seed") or 42)
+                gen_device = "cuda" if torch.cuda.is_available() else "cpu"
+                generator = torch.Generator(device=gen_device).manual_seed(seed)
+                self._report_job_progress(job_id, "running", 38, f"开始 GPU 视频推理（{width}×{height}，{steps} 步）")
+
+                def _step_callback(_pipe, step_idx, _timestep, cb_kwargs):
+                    pct = 38 + int(((step_idx + 1) / max(1, steps)) * 52)
+                    self._report_job_progress(
+                        job_id, "running", min(92, pct), f"GPU 正在采样视频：第 {step_idx + 1} / {steps} 步"
+                    )
+                    return cb_kwargs
+
+                month_dir = active_outputs_root() / dt.datetime.now().strftime("%Y-%m")
+                month_dir.mkdir(parents=True, exist_ok=True)
 
                 num_frames = int(params.get("num_frames") or 49)
                 fps = int(params.get("fps") or 16)

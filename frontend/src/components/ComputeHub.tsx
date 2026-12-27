@@ -403,7 +403,7 @@ export const ComputeHub: React.FC<Props> = ({
                     onClick={() => onUseModelInStudio(m, m.tasks[0])}
                     className="flex-1 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white transition cursor-pointer"
                   >
-                    去创作台使用
+                    {m.tasks.includes('chat') ? '去 AI 对话使用' : '去创作台使用'}
                   </button>
 
                   {ready && (

@@ -8,10 +8,15 @@
 
 ## 核心特性
 
-- **四合一创作工作台（`/`）**：
-  - 支持 **T2I 文生图**、**I2I 多参考图编辑**、**T2V 文生视频**、**I2V 首帧图生视频** 与原生透明通道 **RGBA PNG**。
-  - 支持多款开源模型：`Qwen-Image 2.1`（官方 / 去审查文本编码器替换版）、`FLUX.1-schnell`、`Wan2.1-T2V-1.3B`、`LTX-Video`、`Wan2.1-I2V-14B`。
-  - 默认支持 **BF16 → 8-bit 量化（`bitsandbytes`）**，`Qwen-Image 2.1` 实测仅占 ~19.5 GB 显存，**单张 NVIDIA L4 (24GB)** 即可整卡运行。
+- **五合一视觉 + 文字创作工作台（`/`）**：
+  - 支持 **T2I 文生图**、**I2I 多参考图编辑**、**T2V 文生视频**、**I2V 首帧图生视频**、**原生透明通道 RGBA PNG** 与 **无审查 AI 文字对话（Chat）**。
+  - 视觉模型：`Qwen-Image 2.1`（官方 / 去审查版）、`FLUX.1-schnell`、`Wan2.1-T2V-1.3B`、`LTX-Video`、`Wan2.1-I2V-14B`；默认支持 **BF16 → 8-bit 量化（`bitsandbytes`）**，单张 **NVIDIA L4 (24GB)** 即可整卡稳跑 `Qwen-Image 2.1`。
+  - 文字大模型（按当前显卡自动匹配两档）：
+    - **标准档**：`Huihui-Qwen3-8B-abliterated-v2`（适配 T4 16GB 4-bit / L4 24GB 8-bit）
+    - **旗舰档**：`Huihui-Qwen3.8-27B-abliterated`（适配 A100 80GB 满血 BF16 / A100 40GB 8-bit / L4 24GB 4-bit）
+    - 支持深度思考开关、流式进度展示，以及将对话生成的画面描述一键发往视觉提示词框。
+- **开发者多用户隔离链接系统（`/admin`）**：
+  - 支持一键生成独立邀请链接（`/?access=prism_xxxx`），自由控制每个链接的权限（可用模式、显卡档位、模型、自动开机、次数配额与有效期）及记录隔离模式（全新空白空间 / 可见默认空间历史），可选开启全站邀请门禁。
 - **Google Colab 官方 API 自动弹性算力（`/admin`）**：
   - 直接对接官方 REST API `colaboratory.googleapis.com/v1beta`（`runtimespecs.list` / `runtimes.create` / `runtimes.list` / `runtimes.delete`）并通过 Jupyter WebSocket 远程引导无头 Worker。
   - **按需自动开机**：客户提交任务且当前无开机显卡时自动拉起 L4 / A100，实时在画布展示唤醒与模型加载进度。

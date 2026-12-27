@@ -35,8 +35,8 @@ ACCEL_META: dict[str, dict[str, Any]] = {
         "vram_total_mb": 16384,
         "ram_total_mb": 13312,
         "est_cu_hr": 1.1,
-        "supported_tasks": ["t2i", "i2i", "t2v"],
-        "tier_label": "轻量省算力（视频 1.3B / FLUX）",
+        "supported_tasks": ["t2i", "i2i", "t2v", "chat"],
+        "tier_label": "轻量省算力（对话 8B / 视频 1.3B / FLUX）",
     },
     "L4": {
         "gpu_name": "NVIDIA L4 · 24GB",
@@ -44,8 +44,8 @@ ACCEL_META: dict[str, dict[str, Any]] = {
         "vram_total_mb": 24576,
         "ram_total_mb": 54272,
         "est_cu_hr": 4.8,
-        "supported_tasks": ["t2i", "i2i", "t2v", "i2v"],
-        "tier_label": "高性价比主力（8-bit 整卡跑 Qwen 2.1）",
+        "supported_tasks": ["t2i", "i2i", "t2v", "i2v", "chat"],
+        "tier_label": "高性价比主力（8-bit 整卡跑 Qwen 2.1 & 8B 对话）",
     },
     "G4": {
         "gpu_name": "NVIDIA G4 · 24GB+",
@@ -53,7 +53,7 @@ ACCEL_META: dict[str, dict[str, Any]] = {
         "vram_total_mb": 24576,
         "ram_total_mb": 54272,
         "est_cu_hr": 5.5,
-        "supported_tasks": ["t2i", "i2i", "t2v", "i2v"],
+        "supported_tasks": ["t2i", "i2i", "t2v", "i2v", "chat"],
         "tier_label": "新一代主力显卡",
     },
     "A100": {
@@ -62,8 +62,8 @@ ACCEL_META: dict[str, dict[str, Any]] = {
         "vram_total_mb": 40960,
         "ram_total_mb": 85504,
         "est_cu_hr": 7.0,
-        "supported_tasks": ["t2i", "i2i", "t2v", "i2v"],
-        "tier_label": "旗舰高速卡（极速 2K / 14B 视频）",
+        "supported_tasks": ["t2i", "i2i", "t2v", "i2v", "chat"],
+        "tier_label": "旗舰高速卡（极速 2K / 27B 旗舰对话 / 14B 视频）",
     },
     "H100": {
         "gpu_name": "NVIDIA H100 · 80GB",
@@ -71,7 +71,7 @@ ACCEL_META: dict[str, dict[str, Any]] = {
         "vram_total_mb": 81920,
         "ram_total_mb": 170000,
         "est_cu_hr": 13.0,
-        "supported_tasks": ["t2i", "i2i", "t2v", "i2v"],
+        "supported_tasks": ["t2i", "i2i", "t2v", "i2v", "chat"],
         "tier_label": "顶配算力卡（整卡 BF16 / 旗舰视频）",
     },
 }

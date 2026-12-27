@@ -243,13 +243,15 @@ export const CreationStudio: React.FC<Props> = ({
     }
   }
 
+  const visualJobs = useMemo(() => jobs.filter((j) => j.task_type !== 'chat'), [jobs])
+
   const activeStageJob = useMemo(() => {
     if (selectedJobId) {
-      const found = jobs.find((j) => j.job_id === selectedJobId)
+      const found = visualJobs.find((j) => j.job_id === selectedJobId)
       if (found) return found
     }
-    return jobs[0] || null
-  }, [jobs, selectedJobId])
+    return visualJobs[0] || null
+  }, [visualJobs, selectedJobId])
 
   const activeStageAsset = useMemo(() => {
     if (activeStageJob?.output_asset_id) {
@@ -858,17 +860,17 @@ export const CreationStudio: React.FC<Props> = ({
         <div className="studio-glass rounded-2xl p-3.5">
           <div className="flex items-center justify-between mb-2.5">
             <span className="text-xs font-semibold text-slate-200">
-              任务队列与最近作品（{jobs.length} 条任务）
+              任务队列与最近作品（{visualJobs.length} 条任务）
             </span>
             <span className="text-[11px] text-slate-400">点击卡片切换画布预览</span>
           </div>
-          {jobs.length === 0 ? (
+          {visualJobs.length === 0 ? (
             <div className="text-xs text-slate-500 py-4 text-center">
               暂无生成任务，在左侧输入描述即可开始创作。
             </div>
           ) : (
             <div className="flex gap-2.5 overflow-x-auto pb-1">
-              {jobs.slice(0, 16).map((j) => {
+              {visualJobs.slice(0, 16).map((j) => {
                 const active = activeStageJob?.job_id === j.job_id
                 const running = ['queued', 'claimed', 'loading_model', 'running', 'uploading'].includes(j.status)
                 return (

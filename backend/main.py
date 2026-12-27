@@ -149,7 +149,7 @@ def _require_admin_auth(request: Request, x_admin_pin: str | None) -> None:
 
 
 DEFAULT_PERMISSIONS: dict[str, Any] = {
-    "allowed_tasks": ["t2i", "i2i", "t2v", "i2v"],
+    "allowed_tasks": ["t2i", "i2i", "t2v", "i2v", "chat"],
     "allowed_models": [],
     "allowed_gpus": [],
     "allow_auto_boot": True,
@@ -268,9 +268,9 @@ def _access_profile_payload(ctx: dict[str, Any]) -> dict[str, Any]:
 
 # ---------- Request Models ----------
 class CreateJobRequest(BaseModel):
-    task_type: str = Field(..., pattern="^(t2i|i2i|t2v|i2v)$")
+    task_type: str = Field(..., pattern="^(t2i|i2i|t2v|i2v|chat)$")
     model_id: str
-    prompt: str = Field(..., min_length=1, max_length=4000)
+    prompt: str = Field(..., min_length=1, max_length=12000)
     negative_prompt: str = ""
     target_worker_id: str | None = None
     input_asset_ids: list[str] = Field(default_factory=list)
@@ -290,7 +290,7 @@ class WorkerRegisterRequest(BaseModel):
     drive_free_gb: float | None = None
     loaded_model_id: str | None = None
     installed_models: list[str] = Field(default_factory=list)
-    supported_tasks: list[str] = Field(default_factory=lambda: ["t2i", "i2i", "t2v", "i2v"])
+    supported_tasks: list[str] = Field(default_factory=lambda: ["t2i", "i2i", "t2v", "i2v", "chat"])
     status: str = "online"
     status_message: str = "就绪"
     current_job_id: str | None = None
@@ -316,6 +316,35 @@ class WorkerJobProgressRequest(BaseModel):
 
 class WorkerJobFailRequest(BaseModel):
     error_message: str
+
+
+class WorkerJobTextResultRequest(BaseModel):
+    response_text: str
+    thinking_text: str = ""
+    tokens_generated: int = 0
+    tokens_per_sec: float = 0.0
+    precision_mode: str = ""
+    gpu_name: str = ""
+
+
+def _resolve_auto_llm_model(workers: list[dict[str, Any]], target_worker_id: str | None, allowed_models: list[str]) -> str:
+    """Match the best uncensored LLM tier automatically based on the selected/online GPU's VRAM."""
+    candidates = [w for w in workers if w["status"] not in ("offline", "error")]
+    picked = None
+    if target_worker_id:
+        picked = next((w for w in candidates if w["worker_id"] == target_worker_id), None)
+    if not picked:
+        # Prefer already-online live GPU over standby cards
+        picked = next((w for w in candidates if w["provider"] not in ("colab_auto", "modal")), None) or (
+            candidates[0] if candidates else None
+        )
+    vram_gb = (int(picked.get("vram_total_mb") or 0) / 1024.0) if picked else 24.0
+    preferred = "qwen3.8-27b-uncensored" if vram_gb >= 36.0 else "qwen3-8b-uncensored"
+    if allowed_models and preferred not in allowed_models:
+        for fallback in ("qwen3-8b-uncensored", "qwen3.8-27b-uncensored"):
+            if fallback in allowed_models:
+                return fallback
+    return preferred
 
 
 def _all_workers() -> list[dict[str, Any]]:
@@ -373,7 +402,7 @@ class ColabApiOAuthUploadRequest(BaseModel):
 
 
 class AccessLinkPermissions(BaseModel):
-    allowed_tasks: list[str] = Field(default_factory=lambda: ["t2i", "i2i", "t2v", "i2v"])
+    allowed_tasks: list[str] = Field(default_factory=lambda: ["t2i", "i2i", "t2v", "i2v", "chat"])
     allowed_models: list[str] = Field(default_factory=list)
     allowed_gpus: list[str] = Field(default_factory=list)
     allow_auto_boot: bool = True
@@ -664,18 +693,24 @@ async def api_create_job(
     perms = ctx["permissions"]
     lnk = ctx.get("link")
 
-    if req.task_type not in (perms.get("allowed_tasks") or ["t2i", "i2i", "t2v", "i2v"]):
-        raise HTTPException(status_code=403, detail=f"当前访问链接未开放 {req.task_type.upper()} 创作模式")
+    if req.task_type not in (perms.get("allowed_tasks") or ["t2i", "i2i", "t2v", "i2v", "chat"]):
+        raise HTTPException(status_code=403, detail=f"当前访问链接未开放 {req.task_type.upper()} 模式")
     allowed_models = perms.get("allowed_models") or []
-    if allowed_models and req.model_id not in allowed_models:
+    workers = _filter_workers_for_ctx(_all_workers(), ctx)
+
+    effective_model_id = req.model_id
+    if req.task_type == "chat" and effective_model_id == "auto":
+        effective_model_id = _resolve_auto_llm_model(workers, req.target_worker_id, allowed_models)
+
+    if allowed_models and effective_model_id not in allowed_models:
         raise HTTPException(status_code=403, detail="当前访问链接未开放该模型权限")
     max_jobs = int(perms.get("max_jobs") or 0)
     if lnk and max_jobs > 0 and int(lnk["jobs_used"]) >= max_jobs:
         raise HTTPException(status_code=403, detail=f"当前专属链接生成次数已达上限（{max_jobs} 次），请联系管理员扩容")
 
-    if req.model_id not in MODEL_MAP:
-        raise HTTPException(status_code=400, detail=f"未知模型：{req.model_id}")
-    model = MODEL_MAP[req.model_id]
+    if effective_model_id not in MODEL_MAP:
+        raise HTTPException(status_code=400, detail=f"未知模型：{effective_model_id}")
+    model = MODEL_MAP[effective_model_id]
     if req.task_type not in model["tasks"]:
         raise HTTPException(
             status_code=400,
@@ -689,7 +724,6 @@ async def api_create_job(
         if not ref_a or ref_a.get("workspace_id", "default") not in ctx["visible_workspaces"]:
             raise HTTPException(status_code=403, detail="无权引用不属于当前空间的参考图")
 
-    workers = _filter_workers_for_ctx(_all_workers(), ctx)
     online_workers = [w for w in workers if w["status"] != "offline"]
     allow_auto_boot = bool(perms.get("allow_auto_boot", True))
     allowed_gpus = [str(g).upper() for g in (perms.get("allowed_gpus") or [])]
@@ -721,13 +755,13 @@ async def api_create_job(
         elif chosen and chosen["provider"] == "colab_auto":
             if not allow_auto_boot:
                 raise HTTPException(status_code=403, detail="当前访问链接未开放自动开机权限，请等待管理员开启显卡")
-            chosen_colab_acc = pick_best_colab_accelerator(req.model_id, chosen["worker_id"])
+            chosen_colab_acc = pick_best_colab_accelerator(effective_model_id, chosen["worker_id"])
     else:
         # Prefer already-running live GPU workers; else wake Colab API GPU; else route to Modal Serverless
         live_gpu = [w for w in online_workers if w["provider"] not in ("modal", "colab_auto") and w["status"] != "error"]
         if not live_gpu:
             if allow_auto_boot:
-                cand_acc = pick_best_colab_accelerator(req.model_id, None)
+                cand_acc = pick_best_colab_accelerator(effective_model_id, None)
                 if cand_acc and (not allowed_gpus or cand_acc in allowed_gpus):
                     chosen_colab_acc = cand_acc
                 elif allowed_gpus:
@@ -735,12 +769,12 @@ async def api_create_job(
                         if any(w["worker_id"] == f"colab-auto-{ag}" for w in online_workers):
                             chosen_colab_acc = ag
                             break
-            if not chosen_colab_acc:
-                chosen_modal_wid = pick_best_modal_worker(req.model_id, req.params or {})
+            if not chosen_colab_acc and req.task_type != "chat":
+                chosen_modal_wid = pick_best_modal_worker(effective_model_id, req.params or {})
 
     if chosen_modal_wid:
         mstate = load_modal_state()
-        if req.model_id not in (mstate.get("volume_models") or []):
+        if effective_model_id not in (mstate.get("volume_models") or []):
             raise HTTPException(
                 status_code=409,
                 detail=f"Modal 云盘尚未拉取模型 {model['short_name']}，请先在管理后台 /admin 点击「拉取至 Modal 云盘」。",
@@ -772,7 +806,7 @@ async def api_create_job(
             "job_id": job_id,
             "workspace_id": ctx["workspace_id"],
             "task_type": req.task_type,
-            "model_id": req.model_id,
+            "model_id": effective_model_id,
             "target_worker_id": effective_target,
             "prompt": req.prompt.strip(),
             "negative_prompt": req.negative_prompt.strip(),
@@ -1390,6 +1424,46 @@ async def worker_job_artifact(
         finished_at=utc_now_iso(),
     )
     return {"ok": True, "job": updated_job, "asset": asset}
+
+
+@app.post("/api/worker/jobs/{job_id}/text-result")
+def worker_job_text_result(
+    job_id: str,
+    req: WorkerJobTextResultRequest,
+    x_worker_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _require_worker_auth(x_worker_token)
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    touch_colab_activity(job.get("assigned_worker_id"))
+    merged_params = dict(job.get("params") or {})
+    merged_params["response_text"] = req.response_text
+    if req.thinking_text:
+        merged_params["thinking_text"] = req.thinking_text
+    merged_params["tokens_generated"] = req.tokens_generated
+    merged_params["tokens_per_sec"] = round(float(req.tokens_per_sec or 0.0), 1)
+    if req.precision_mode:
+        merged_params["precision_mode"] = req.precision_mode
+    if req.gpu_name:
+        merged_params["gpu_name"] = req.gpu_name
+
+    # Persist updated params + mark completed
+    from .db import get_conn
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE jobs SET params_json = ? WHERE job_id = ?",
+            (__import__("json").dumps(merged_params, ensure_ascii=False), job_id),
+        )
+    speed_note = f" · {req.tokens_per_sec:.1f} tok/s" if req.tokens_per_sec > 0 else ""
+    updated_job = update_job(
+        job_id,
+        status="completed",
+        progress=100,
+        stage_text=f"回复生成完成（{req.tokens_generated} tokens{speed_note}）",
+        finished_at=utc_now_iso(),
+    )
+    return {"ok": True, "job": updated_job}
 
 
 @app.post("/api/worker/jobs/{job_id}/fail")

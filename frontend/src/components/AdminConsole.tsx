@@ -92,7 +92,7 @@ export const AdminConsole: React.FC<Props> = ({
   const [requireAccessLink, setRequireAccessLink] = useState<boolean>(false)
   const [newLinkLabel, setNewLinkLabel] = useState<string>('')
   const [newHistoryMode, setNewHistoryMode] = useState<'isolated' | 'include_legacy'>('isolated')
-  const [newAllowedTasks, setNewAllowedTasks] = useState<TaskType[]>(['t2i', 'i2i', 't2v', 'i2v'])
+  const [newAllowedTasks, setNewAllowedTasks] = useState<TaskType[]>(['t2i', 'i2i', 't2v', 'i2v', 'chat'])
   const [newAllowedGpus, setNewAllowedGpus] = useState<string[]>([])
   const [newAllowedModels, setNewAllowedModels] = useState<string[]>([])
   const [newAllowAutoBoot, setNewAllowAutoBoot] = useState<boolean>(true)
@@ -948,6 +948,7 @@ export const AdminConsole: React.FC<Props> = ({
                       { id: 'i2i' as const, label: '图生图 I2I' },
                       { id: 't2v' as const, label: '文生视频 T2V' },
                       { id: 'i2v' as const, label: '图生视频 I2V' },
+                      { id: 'chat' as const, label: 'AI 对话 CHAT' },
                     ]).map((t) => {
                       const on = newAllowedTasks.includes(t.id)
                       return (

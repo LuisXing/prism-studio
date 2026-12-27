@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
+  Bot,
   CheckCircle2,
   Cpu,
   Image as ImageIcon,
@@ -14,6 +15,7 @@ import {
 } from 'lucide-react'
 import { api, setActiveAccessToken } from './api/client'
 import { AdminConsole } from './components/AdminConsole'
+import { ChatStudio } from './components/ChatStudio'
 import { CloudGallery } from './components/CloudGallery'
 import { ComputeHub } from './components/ComputeHub'
 import { CreationStudio } from './components/CreationStudio'
@@ -30,7 +32,7 @@ import type {
   WorkerNode,
 } from './types'
 
-type NavTab = 'studio' | 'gallery' | 'compute'
+type NavTab = 'studio' | 'chat' | 'gallery' | 'compute'
 
 interface ToastItem {
   id: number
@@ -83,9 +85,11 @@ export default function App() {
       setColabApiStatus(b.colab_api)
       if (b.access_profile) {
         setAccessProfile(b.access_profile)
-        const allowedTasks = b.access_profile.permissions?.allowed_tasks || ['t2i', 'i2i', 't2v', 'i2v']
-        if (allowedTasks.length > 0) {
-          setTaskType((prev) => (allowedTasks.includes(prev) ? prev : allowedTasks[0]))
+        const allowedVisualTasks: TaskType[] = (
+          b.access_profile.permissions?.allowed_tasks || ['t2i', 'i2i', 't2v', 'i2v', 'chat']
+        ).filter((t) => t !== 'chat')
+        if (allowedVisualTasks.length > 0) {
+          setTaskType((prev) => (allowedVisualTasks.includes(prev) ? prev : allowedVisualTasks[0]))
         }
       }
       setJobs(b.recent_jobs)
@@ -176,6 +180,7 @@ export default function App() {
   const standbyWorker = useMemo(() => onlineWorkers.find((w) => w.status === 'standby') || null, [onlineWorkers])
   const studioCount = useMemo(() => galleryItems.filter((a) => a.source === 'studio').length, [galleryItems])
   const allowComputeTab = accessProfile?.permissions?.allow_compute_tab ?? true
+  const allowChatTab = (accessProfile?.permissions?.allowed_tasks || ['t2i', 'i2i', 't2v', 'i2v', 'chat']).includes('chat')
 
   const handleSendToMode = (mode: 'i2i' | 'i2v', asset: AssetItem) => {
     setTaskType(mode)
@@ -200,10 +205,22 @@ export default function App() {
   }
 
   const handleUseModelInStudio = (model: ModelSpec, task: TaskType) => {
+    if (task === 'chat') {
+      setNav('chat')
+      addToast(`已前往 AI 对话台使用：${model.short_name}`, 'info')
+      return
+    }
     setTaskType(task)
     setSelectedModelId(model.id)
     setNav('studio')
     addToast(`已切换工作台模型：${model.short_name}`, 'info')
+  }
+
+  const handleSendPromptToStudio = (promptText: string) => {
+    setPrompt(promptText)
+    setTaskType('t2i')
+    setNav('studio')
+    addToast('已将对话内容载入视觉创作提示词框', 'success')
   }
 
   const handleToggleFavorite = async (assetId: string) => {
@@ -394,6 +411,7 @@ export default function App() {
           <nav className="flex items-center gap-1 bg-white/[0.04] p-1 rounded-xl border border-white/[0.07] shrink-0">
             {([
               { id: 'studio' as const, label: '创作工作台', icon: <Layers className="h-3.5 w-3.5 shrink-0" />, show: true },
+              { id: 'chat' as const, label: 'AI 对话', icon: <Bot className="h-3.5 w-3.5 shrink-0" />, show: allowChatTab },
               { id: 'gallery' as const, label: `云端作品库 (${studioCount})`, icon: <ImageIcon className="h-3.5 w-3.5 shrink-0" />, show: true },
               { id: 'compute' as const, label: '显卡与模型', icon: <Cpu className="h-3.5 w-3.5 shrink-0" />, show: allowComputeTab },
             ]).filter((item) => item.show).map((item) => (
@@ -505,6 +523,22 @@ export default function App() {
             onSendToMode={handleSendToMode}
             onToggleFavorite={handleToggleFavorite}
             onGoCompute={() => allowComputeTab && setNav('compute')}
+            onToast={addToast}
+          />
+        )}
+
+        {nav === 'chat' && allowChatTab && (
+          <ChatStudio
+            models={models}
+            workers={workers}
+            jobs={jobs}
+            selectedWorkerId={selectedWorkerId}
+            setSelectedWorkerId={setSelectedWorkerId}
+            onJobCreated={(job) => setJobs((prev) => [job, ...prev])}
+            onCancelJob={handleCancelJob}
+            onSendPromptToStudio={handleSendPromptToStudio}
+            onGoCompute={() => allowComputeTab && setNav('compute')}
+            allowComputeTab={allowComputeTab}
             onToast={addToast}
           />
         )}

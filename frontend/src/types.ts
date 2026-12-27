@@ -1,4 +1,4 @@
-export type TaskType = 't2i' | 'i2i' | 't2v' | 'i2v'
+export type TaskType = 't2i' | 'i2i' | 't2v' | 'i2v' | 'chat'
 
 export interface ModelSpec {
   id: string
@@ -8,6 +8,7 @@ export interface ModelSpec {
   tasks: TaskType[]
   uncensored: boolean
   recommended: boolean
+  llm_tier?: 'standard' | 'flagship'
   pipeline_kind: string
   repo_id: string
   extra_repo_id?: string | null
