@@ -961,8 +961,10 @@ class PrismColabWorker:
         elif kind == "ltx_video":
             from diffusers import LTXPipeline
 
-            _say("正在加载 LTX-Video 双栖视频管道...", 65)
-            pipe = _from_pretrained_bf16(LTXPipeline, str(base_load_dir))
+            _say("正在检查 LTX-Video 分词器依赖 (sentencepiece / protobuf)...", 60)
+            ltx_tok = self._load_t5_tokenizer_safe(base_load_dir / "tokenizer")
+            _say("正在加载 LTX-Video 双栖视频管道...", 68)
+            pipe = _from_pretrained_bf16(LTXPipeline, str(base_load_dir), tokenizer=ltx_tok)
             mode = _apply_vram_placement(pipe, vram_mb, prefer_full_gpu_gb=36.0)
             self.pipe = pipe
             _say(f"LTX-Video 已就绪（模式：{mode}）", 100)
@@ -1251,6 +1253,39 @@ class PrismColabWorker:
             snapshot_download(**kwargs)
 
         update_cb("completed", 100, f"{model_id} 已完整下载到 Google 云盘！")
+
+    def _load_t5_tokenizer_safe(self, tok_dir: Path) -> Any:
+        """Load T5 SentencePiece tokenizer reliably under transformers v5 (avoids tiktoken spiece.model crash)."""
+        missing_pkgs: list[str] = []
+        try:
+            import sentencepiece  # noqa: F401
+        except Exception:
+            missing_pkgs.append("sentencepiece")
+        try:
+            import google.protobuf  # noqa: F401
+        except Exception:
+            missing_pkgs.append("protobuf")
+        if missing_pkgs:
+            uv_bin = shutil.which("uv")
+            cmd = (
+                [uv_bin, "pip", "install", "--system", "--quiet", *missing_pkgs]
+                if uv_bin
+                else [sys.executable, "-m", "pip", "install", "-q", *missing_pkgs]
+            )
+            subprocess.check_call(cmd)
+
+        from transformers import T5Tokenizer
+
+        try:
+            return T5Tokenizer.from_pretrained(str(tok_dir), local_files_only=True)
+        except Exception as first_exc:
+            print(f"[PrismWorker] T5Tokenizer 默认加载遇到 transformers v5 兼容异常，切换安全构建模式：{first_exc}")
+            import sentencepiece as spm
+
+            sp_file = tok_dir / "spiece.model"
+            sp = spm.SentencePieceProcessor(model_file=str(sp_file))
+            vocab = [(sp.id_to_piece(i), float(sp.get_score(i))) for i in range(sp.get_piece_size())]
+            return T5Tokenizer(vocab=vocab, extra_ids=100, model_max_length=128)
 
     def _load_input_images(self, job: dict[str, Any]) -> list[Image.Image]:
         images: list[Image.Image] = []
@@ -1660,10 +1695,24 @@ class PrismColabWorker:
                     from diffusers import LTXImageToVideoPipeline
 
                     if self.aux_pipe is None:
-                        spec = KNOWN_MODELS[model_id]
-                        load_dir = self._ensure_weight_dir(spec["local_dir_name"], spec["repo_id"])
-                        self.aux_pipe = _from_pretrained_bf16(LTXImageToVideoPipeline, str(load_dir))
-                        _apply_vram_placement(self.aux_pipe, probe_gpu_stats()["vram_total_mb"], prefer_full_gpu_gb=36.0)
+                        if hasattr(LTXImageToVideoPipeline, "from_pipe"):
+                            # Zero extra VRAM: share already-loaded transformer, text_encoder, vae & tokenizer!
+                            self.aux_pipe = LTXImageToVideoPipeline.from_pipe(self.pipe)
+                        else:
+                            spec = KNOWN_MODELS[model_id]
+                            load_dir = self._ensure_weight_dir(
+                                spec["local_dir_name"],
+                                spec["repo_id"],
+                                allow_patterns=spec.get("allow_patterns"),
+                                est_gb=float(spec.get("est_headless_gb") or 26.5),
+                            )
+                            ltx_tok = self._load_t5_tokenizer_safe(load_dir / "tokenizer")
+                            self.aux_pipe = _from_pretrained_bf16(
+                                LTXImageToVideoPipeline, str(load_dir), tokenizer=ltx_tok
+                            )
+                            _apply_vram_placement(
+                                self.aux_pipe, probe_gpu_stats()["vram_total_mb"], prefer_full_gpu_gb=36.0
+                            )
                     active_pipe = self.aux_pipe
 
                 call_kwargs = {

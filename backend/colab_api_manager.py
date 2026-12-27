@@ -708,7 +708,7 @@ try:
         needed.append("torchao>=0.15.0")
     if _ver_tuple("av") == (0, 0, 0):
         needed.append("av")
-    for p in ("pillow", "psutil", "requests"):
+    for p in ("pillow", "psutil", "requests", "sentencepiece", "protobuf"):
         if _ver_tuple(p) == (0, 0, 0):
             needed.append(p)
 
