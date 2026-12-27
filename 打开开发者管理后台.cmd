@@ -1,3 +1,2 @@
 @echo off
-chcp 65001 >nul
-start "" "http://127.0.0.1:8787/admin"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\open_admin.ps1"

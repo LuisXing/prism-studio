@@ -59,6 +59,19 @@ interface Props {
 
 const PIN_STORAGE_KEY = 'prism_admin_pin_session'
 
+const DEFAULT_COLAB_API_STATUS: ColabApiStatus = {
+  configured: false,
+  auto_boot_enabled: true,
+  idle_shutdown_minutes: 15,
+  default_accelerator: 'L4',
+  quantize_8bit: true,
+  enabled_accelerators: ['L4', 'A100'],
+  eligible_specs: [],
+  drive_models: [],
+  booting: [],
+  active_runtime_count: 0,
+}
+
 export const AdminConsole: React.FC<Props> = ({
   workers,
   models,
@@ -73,10 +86,11 @@ export const AdminConsole: React.FC<Props> = ({
   onRescanGallery,
   onToast,
 }) => {
+  const initialColabApi = colabApiStatus || DEFAULT_COLAB_API_STATUS
   const [adminPin, setAdminPin] = useState<string>(() => sessionStorage.getItem(PIN_STORAGE_KEY) || '')
   const [pinInput, setPinInput] = useState<string>(() => sessionStorage.getItem(PIN_STORAGE_KEY) || '')
   const [adminAuthorized, setAdminAuthorized] = useState<boolean>(isLocalAdmin)
-  const [colabApi, setColabApi] = useState<ColabApiStatus>(colabApiStatus)
+  const [colabApi, setColabApi] = useState<ColabApiStatus>(initialColabApi)
 
   const [syncingColab, setSyncingColab] = useState(false)
   const [savingPolicy, setSavingPolicy] = useState(false)
@@ -84,10 +98,10 @@ export const AdminConsole: React.FC<Props> = ({
   const [bootLogModal, setBootLogModal] = useState<{ runtimeName: string; text: string } | null>(null)
 
   // Editable policy fields
-  const [autoBoot, setAutoBoot] = useState<boolean>(colabApiStatus.auto_boot_enabled)
-  const [idleMinutes, setIdleMinutes] = useState<number>(colabApiStatus.idle_shutdown_minutes)
-  const [defaultAccel, setDefaultAccel] = useState<string>(colabApiStatus.default_accelerator || 'L4')
-  const [quant8Bit, setQuant8Bit] = useState<boolean>(colabApiStatus.quantize_8bit)
+  const [autoBoot, setAutoBoot] = useState<boolean>(Boolean(initialColabApi.auto_boot_enabled))
+  const [idleMinutes, setIdleMinutes] = useState<number>(initialColabApi.idle_shutdown_minutes ?? 15)
+  const [defaultAccel, setDefaultAccel] = useState<string>(initialColabApi.default_accelerator || 'L4')
+  const [quant8Bit, setQuant8Bit] = useState<boolean>(Boolean(initialColabApi.quantize_8bit))
 
   // Developer multi-tenant isolated access links state
   const [accessLinks, setAccessLinks] = useState<AccessLinkItem[]>([])
