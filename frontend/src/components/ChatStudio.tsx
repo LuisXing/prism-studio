@@ -17,6 +17,7 @@ import {
   Wand2,
 } from 'lucide-react'
 import { api } from '../api/client'
+import { copyTextToClipboard } from '../utils/clipboard'
 import type {
   JobItem,
   ModelSpec,
@@ -224,10 +225,13 @@ export const ChatStudio: React.FC<Props> = ({
   }
 
   const copyText = (text: string) => {
-    navigator.clipboard?.writeText(text).then(
-      () => onToast('已复制回复内容', 'success'),
-      () => onToast('复制失败', 'error'),
-    )
+    void copyTextToClipboard(text).then((ok) => {
+      if (ok) {
+        onToast('已复制回复内容', 'success')
+      } else {
+        onToast('复制失败，请手动选中复制', 'error')
+      }
+    })
   }
 
   const effectiveDisplayModel =

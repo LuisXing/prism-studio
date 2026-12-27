@@ -7,6 +7,7 @@ import {
   Cpu,
   Download,
   Eraser,
+  ExternalLink,
   FileText,
   FolderSync,
   HardDrive,
@@ -27,6 +28,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { api } from '../api/client'
+import { copyTextToClipboard } from '../utils/clipboard'
 import type {
   AccessLinkItem,
   AssetItem,
@@ -334,8 +336,13 @@ export const AdminConsole: React.FC<Props> = ({
       )
       setAccessLinks((prev) => [res.link, ...prev])
       setNewLinkLabel('')
-      navigator.clipboard?.writeText(res.link.share_url).catch(() => {})
-      onToast(`专属隔离链接已生成并复制到剪贴板：${res.link.label}`, 'success')
+      const copied = await copyTextToClipboard(res.link.share_url)
+      onToast(
+        copied
+          ? `专属隔离链接已生成并复制到剪贴板：${res.link.label}`
+          : `专属隔离链接已生成（请点击下方「复制链接」或直接点击网址）：${res.link.label}`,
+        'success',
+      )
     } catch (err: any) {
       onToast(err?.message || '生成链接失败', 'error')
     } finally {
@@ -436,10 +443,13 @@ export const AdminConsole: React.FC<Props> = ({
   }
 
   const copyText = (text: string, label: string) => {
-    navigator.clipboard?.writeText(text).then(
-      () => onToast(`已复制${label}`, 'success'),
-      () => onToast('复制失败，请手动复制', 'error'),
-    )
+    void copyTextToClipboard(text).then((ok) => {
+      if (ok) {
+        onToast(`已复制${label}`, 'success')
+      } else {
+        onToast('浏览器限制自动复制，请直接手动选中复制', 'error')
+      }
+    })
   }
 
   const studioCount = galleryItems.filter((a) => a.source === 'studio').length
@@ -1124,10 +1134,26 @@ export const AdminConsole: React.FC<Props> = ({
                           <span>自动开机：{lnk.permissions.allow_auto_boot ? '允许' : '禁止'}</span>
                           <span>有效期：{lnk.expires_at ? lnk.expires_at.replace('T', ' ').slice(0, 16) + ' UTC' : '永久'}</span>
                         </div>
-                        <div className="text-[11px] font-mono text-indigo-300/90 truncate">{lnk.share_url}</div>
+                        <a
+                          href={lnk.share_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="block text-[11px] font-mono text-indigo-300/90 hover:text-indigo-200 hover:underline truncate"
+                          title="点击直接在新标签页打开此隔离空间"
+                        >
+                          {lnk.share_url}
+                        </a>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <a
+                          href={lnk.share_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-xs text-emerald-100 border border-emerald-400/35 flex items-center gap-1"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" /> 打开
+                        </a>
                         <button
                           type="button"
                           onClick={() => copyText(lnk.share_url, `「${lnk.label}」专属链接`)}

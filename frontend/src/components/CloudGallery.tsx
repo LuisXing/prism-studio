@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react'
 import { withAccessUrl } from '../api/client'
+import { copyTextToClipboard } from '../utils/clipboard'
 import type { AssetItem, TaskType } from '../types'
 
 interface Props {
@@ -87,10 +88,13 @@ export const CloudGallery: React.FC<Props> = ({
   }
 
   const copyText = (text: string, label: string) => {
-    navigator.clipboard?.writeText(text).then(
-      () => onToast(`已复制${label}`, 'success'),
-      () => onToast('复制失败，请手动选中复制', 'error'),
-    )
+    void copyTextToClipboard(text).then((ok) => {
+      if (ok) {
+        onToast(`已复制${label}`, 'success')
+      } else {
+        onToast('复制失败，请手动选中复制', 'error')
+      }
+    })
   }
 
   return (
