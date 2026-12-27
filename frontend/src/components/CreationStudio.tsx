@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Check,
@@ -106,6 +106,8 @@ export const CreationStudio: React.FC<Props> = ({
     () => compatibleModels.find((m) => m.id === selectedModelId) || compatibleModels[0],
     [compatibleModels, selectedModelId],
   )
+  const isMiniMaxH3 = activeModel?.id === 'minimax-h3'
+  const maxRefAllowed = taskType === 'i2v' ? Math.max(1, activeModel?.max_ref_images || 1) : Math.min(6, activeModel?.max_ref_images || 4)
   const onlineWorkers = useMemo(() => workers.filter((w) => w.status !== 'offline'), [workers])
   const liveReadyCount = useMemo(
     () => onlineWorkers.filter((w) => w.provider !== 'colab_auto' && w.status !== 'error').length,
@@ -134,6 +136,19 @@ export const CreationStudio: React.FC<Props> = ({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
+  useEffect(() => {
+    if (isMiniMaxH3) {
+      setFps(24)
+      setFrames((prev) => (prev < 124 || prev > 362 ? 124 : prev))
+      setSteps((prev) => (prev < 10 || prev > 50 ? 25 : prev))
+      if (!aspectKey.includes('_h3') && aspectKey !== '16:9_768p' && videoResolutions['16:9_h3']) {
+        setAspectKey('16:9_h3')
+      }
+    } else if (isVideo) {
+      setFrames((prev) => (prev > 81 ? 49 : prev))
+    }
+  }, [isMiniMaxH3, isVideo])
+
   const handleModeSwitch = (nextMode: TaskType) => {
     setTaskType(nextMode)
     const nextModels = models.filter((m) => m.tasks.includes(nextMode))
@@ -157,12 +172,15 @@ export const CreationStudio: React.FC<Props> = ({
       setSteps(m.default_steps)
       if (m.default_frames) setFrames(m.default_frames)
       if (m.default_fps) setFps(m.default_fps)
+      if (mid === 'minimax-h3' && videoResolutions['16:9_h3']) {
+        setAspectKey('16:9_h3')
+      }
     }
   }
 
   const handleFilesSelected = async (files: FileList | null) => {
     if (!files || files.length === 0) return
-    const maxAllowed = taskType === 'i2v' ? 1 : Math.min(6, activeModel?.max_ref_images || 4)
+    const maxAllowed = maxRefAllowed
     setUploading(true)
     try {
       const uploaded: AssetItem[] = []
@@ -170,7 +188,11 @@ export const CreationStudio: React.FC<Props> = ({
         const asset = await api.uploadReference(file)
         uploaded.push(asset)
       }
-      setRefAssets((prev) => (taskType === 'i2v' ? uploaded.slice(0, 1) : [...prev, ...uploaded].slice(0, maxAllowed)))
+      setRefAssets((prev) =>
+        taskType === 'i2v' && maxAllowed === 1
+          ? uploaded.slice(0, 1)
+          : [...prev, ...uploaded].slice(0, maxAllowed),
+      )
       onToast(`已上传 ${uploaded.length} 张参考图`, 'success')
     } catch (err: any) {
       onToast(err?.message || '上传失败', 'error')
@@ -379,12 +401,22 @@ export const CreationStudio: React.FC<Props> = ({
             </div>
           </div>
 
+          {isMiniMaxH3 && (
+            <div className="rounded-xl bg-amber-500/[0.08] border border-amber-400/25 px-3 py-2 text-[11px] text-amber-100/90 leading-relaxed">
+              <span className="font-semibold text-amber-300">🔊 MiniMax-H3 音画同步模式</span>：单次生成 24fps 画面 + 原生 32kHz 立体声对白/音效（可在描述中写台词、环境声与配乐）。需选择 <span className="font-medium text-white">A100</span> 显卡，首次拉取约 134 GB（约 5–7 分钟，会自动腾出临时盘缓存）。
+            </div>
+          )}
+
           {/* Reference Image Area for I2I / I2V */}
           {needsRef && (
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <label className="text-xs font-medium text-slate-300">
-                  {taskType === 'i2v' ? '首帧驱动图片（必填）' : `参考图 / 待编辑原图（最多 ${Math.min(6, activeModel?.max_ref_images || 4)} 张）`}
+                  {taskType === 'i2v'
+                    ? isMiniMaxH3
+                      ? '首帧 / 可选尾帧参考图（1~2 张：第1张首帧，第2张尾帧）'
+                      : '首帧驱动图片（必填）'
+                    : `参考图 / 待编辑原图（最多 ${maxRefAllowed} 张）`}
                 </label>
                 <button
                   type="button"
@@ -414,7 +446,7 @@ export const CreationStudio: React.FC<Props> = ({
                   </div>
                 ))}
 
-                {(taskType === 'i2i' ? refAssets.length < 6 : refAssets.length < 1) && (
+                {refAssets.length < maxRefAllowed && (
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
@@ -430,7 +462,7 @@ export const CreationStudio: React.FC<Props> = ({
                 ref={fileInputRef}
                 type="file"
                 accept="image/png,image/jpeg,image/webp"
-                multiple={taskType === 'i2i'}
+                multiple={maxRefAllowed > 1}
                 className="hidden"
                 onChange={(e) => handleFilesSelected(e.target.files)}
               />
@@ -568,16 +600,16 @@ export const CreationStudio: React.FC<Props> = ({
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <div className="flex justify-between text-[11px] text-slate-400 mb-1">
-                        <span>视频帧数</span>
+                        <span>{isMiniMaxH3 ? '音画时长 / 帧数 (5–15s)' : '视频帧数'}</span>
                         <span className="text-slate-200 tabular-nums">
                           {frames} 帧 (≈{(frames / Math.max(1, fps)).toFixed(1)}s)
                         </span>
                       </div>
                       <input
                         type="range"
-                        min={17}
-                        max={81}
-                        step={8}
+                        min={isMiniMaxH3 ? 124 : 17}
+                        max={isMiniMaxH3 ? 362 : 81}
+                        step={isMiniMaxH3 ? 17 : 8}
                         value={frames}
                         onChange={(e) => setFrames(Number(e.target.value))}
                         className="w-full accent-sky-400"
@@ -586,12 +618,15 @@ export const CreationStudio: React.FC<Props> = ({
                     <div>
                       <div className="flex justify-between text-[11px] text-slate-400 mb-1">
                         <span>帧率 (FPS)</span>
-                        <span className="text-slate-200 tabular-nums">{fps} fps</span>
+                        <span className="text-slate-200 tabular-nums">
+                          {isMiniMaxH3 ? '24 fps (H3 固定)' : `${fps} fps`}
+                        </span>
                       </div>
                       <select
-                        value={fps}
+                        value={isMiniMaxH3 ? 24 : fps}
+                        disabled={isMiniMaxH3}
                         onChange={(e) => setFps(Number(e.target.value))}
-                        className="w-full bg-[#101522] border border-white/10 rounded-lg px-2 py-1 text-xs text-slate-200"
+                        className="w-full bg-[#101522] border border-white/10 rounded-lg px-2 py-1 text-xs text-slate-200 disabled:opacity-60"
                       >
                         <option value={12}>12 fps</option>
                         <option value={16}>16 fps</option>
@@ -941,12 +976,14 @@ export const CreationStudio: React.FC<Props> = ({
                       key={img.asset_id}
                       type="button"
                       onClick={() => {
-                        if (taskType === 'i2v') {
+                        if (taskType === 'i2v' && maxRefAllowed === 1) {
                           setRefAssets([img])
                           setShowGalleryPicker(false)
                         } else {
                           setRefAssets((prev) =>
-                            chosen ? prev.filter((x) => x.asset_id !== img.asset_id) : [...prev, img].slice(0, 6),
+                            chosen
+                              ? prev.filter((x) => x.asset_id !== img.asset_id)
+                              : [...prev, img].slice(0, maxRefAllowed),
                           )
                         }
                       }}

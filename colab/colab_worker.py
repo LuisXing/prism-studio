@@ -88,6 +88,26 @@ KNOWN_MODELS: dict[str, dict[str, Any]] = {
         "local_dir_name": "Wan2.1-I2V-14B-480P-Diffusers",
         "extra_dir_name": None,
     },
+    "minimax-h3": {
+        "pipeline_kind": "minimax_h3",
+        "repo_id": "MiniMaxAI/MiniMax-H3",
+        "est_headless_gb": 134.1,
+        "extra_repo_id": None,
+        "local_dir_name": "MiniMax-H3",
+        "extra_dir_name": None,
+        "allow_patterns": [
+            "model_index.json",
+            "modular_model_index.json",
+            "transformer/*",
+            "text_encoder/*",
+            "vae/*",
+            "audio_vae/*",
+            "tokenizer/*",
+            "processor/*",
+            "scheduler/*",
+            "audio_scheduler/*",
+        ],
+    },
     "qwen3-8b-uncensored": {
         "pipeline_kind": "llm_chat",
         "llm_tier": "standard",
@@ -466,6 +486,7 @@ class PrismColabWorker:
         self.loaded_pipeline_kind: str | None = None
         self.pipe: Any = None
         self.aux_pipe: Any = None  # e.g., I2V variant when LTX supports both
+        self.components_manager: Any = None  # e.g., diffusers ComponentsManager for MiniMax-H3
         self.llm_tokenizer: Any = None
         self.llm_precision_mode: str = ""
         self.status = "online"
@@ -501,6 +522,14 @@ class PrismColabWorker:
         print(f"[PrismWorker] 注册成功 -> {self.base_url} (worker_id={self.worker_id})")
 
     def unload_model(self) -> None:
+        if self.components_manager is not None:
+            try:
+                if hasattr(self.components_manager, "offload_all"):
+                    self.components_manager.offload_all()
+            except Exception:
+                pass
+            del self.components_manager
+            self.components_manager = None
         if self.pipe is not None:
             del self.pipe
             self.pipe = None
@@ -590,6 +619,52 @@ class PrismColabWorker:
             stop_evt.set()
             mon_t.join(timeout=1.0)
 
+    def _ensure_local_disk_space(
+        self,
+        needed_gb: float,
+        protect_dir_name: str,
+        report_fn=None,
+    ) -> None:
+        """Evict oldest cached model folders from ephemeral /content/prism_models_ssd when disk is tight."""
+        if needed_gb <= 0:
+            return
+        LOCAL_SSD_ROOT.mkdir(parents=True, exist_ok=True)
+        min_free_gb = needed_gb + 10.0
+        free_gb = shutil.disk_usage(str(LOCAL_SSD_ROOT)).free / (1024**3)
+        if free_gb >= min_free_gb:
+            return
+
+        candidates = [
+            p
+            for p in LOCAL_SSD_ROOT.iterdir()
+            if p.is_dir() and p.name != protect_dir_name
+        ]
+        candidates.sort(key=lambda p: p.stat().st_mtime)
+        for old_dir in candidates:
+            if free_gb >= min_free_gb:
+                break
+            sz_gb = dir_size_bytes(old_dir) / (1024**3)
+            if report_fn:
+                report_fn(
+                    f"本地临时盘剩余 {free_gb:.1f} GB，正在自动清理旧模型缓存 {old_dir.name} ({sz_gb:.1f} GB)..."
+                )
+            shutil.rmtree(old_dir, ignore_errors=True)
+            free_gb = shutil.disk_usage(str(LOCAL_SSD_ROOT)).free / (1024**3)
+
+        # Also prune stale HF hub cache if disk is still below required threshold
+        if free_gb < min_free_gb:
+            hf_hub = LOCAL_FALLBACK_ROOT / "hf_home" / "hub"
+            if hf_hub.exists():
+                shutil.rmtree(hf_hub, ignore_errors=True)
+                hf_hub.mkdir(parents=True, exist_ok=True)
+                free_gb = shutil.disk_usage(str(LOCAL_SSD_ROOT)).free / (1024**3)
+
+        if free_gb < needed_gb * 0.9:
+            raise RuntimeError(
+                f"当前显卡实例临时磁盘仅剩 {free_gb:.1f} GB，不足以存放该模型（约需 {needed_gb:.1f} GB）。"
+                "建议切换到 A100 高配实例，或先使用体量更小的模型（如 Wan2.1 / LTX-Video）。"
+            )
+
     def _ensure_weight_dir(
         self,
         local_dir_name: str,
@@ -613,6 +688,12 @@ class PrismColabWorker:
         ready_flag = local_dest / ".prism_ready"
         if ready_flag.exists() and local_dest.exists() and any(local_dest.iterdir()):
             return local_dest
+
+        # Ensure ephemeral NVMe SSD has room before starting a massive (e.g. 134 GB MiniMax-H3) pull
+        existing_gb = dir_size_bytes(local_dest) / (1024**3) if local_dest.exists() else 0.0
+        remaining_gb = max(0.0, est_gb - existing_gb)
+        if remaining_gb > 2.0:
+            self._ensure_local_disk_space(remaining_gb, local_dir_name, report_fn=report_fn)
 
         # Headless mode: HuggingFace Rust Xet (300-1000 MB/s on GCP) FIRST — 10x faster than Drive REST API (~45 MB/s)!
         try:
@@ -692,6 +773,7 @@ class PrismColabWorker:
             base_load_dir = self._ensure_weight_dir(
                 spec["local_dir_name"],
                 spec["repo_id"],
+                allow_patterns=spec.get("allow_patterns"),
                 ignore_patterns=["text_encoder/*"] if kind == "qwen_image_21_uncensored" else None,
                 skip_drive_subdirs=skip_subs,
                 est_gb=14.6 if kind == "qwen_image_21_uncensored" else float(spec.get("est_headless_gb") or 0.0),
@@ -819,6 +901,163 @@ class PrismColabWorker:
             mode = _apply_vram_placement(pipe, vram_mb, prefer_full_gpu_gb=36.0)
             self.pipe = pipe
             _say(f"LTX-Video 已就绪（模式：{mode}）", 100)
+
+        elif kind == "minimax_h3":
+            import torch
+            from diffusers import ComponentsManager, MiniMaxH3Transformer3DModel, ModularPipeline
+            from diffusers.hooks import apply_group_offloading
+            from transformers import Qwen3VLForConditionalGeneration
+
+            vram_gb = vram_mb / 1024.0
+            ram_gb = (hw.get("ram_total_mb") or 0) / 1024.0
+            if 0 < vram_gb < 22.0:
+                raise RuntimeError(
+                    f"当前显卡仅 {vram_gb:.1f} GB，MiniMax-H3 音画同步视频模型需要 A100（推荐 80GB，40GB 走 INT8 流式卸载）。请切换到 A100 节点。"
+                )
+
+            base_str = str(base_load_dir)
+            if vram_gb >= 68.0 and ram_gb >= 120.0:
+                # Official A100-80GB / H100 recipe: full BF16 with ComponentsManager auto CPU offload
+                _say("正在按 A100-80GB 官方 BF16 动态卸载方案加载 MiniMax-H3（音画同步）...", 55)
+                manager = ComponentsManager()
+                pipe = ModularPipeline.from_pretrained(base_str, components_manager=manager, local_files_only=True)
+                pipe.load_components(
+                    workflow="fl2va",
+                    pretrained_model_name_or_path=base_str,
+                    local_files_only=True,
+                    dtype=torch.bfloat16,
+                )
+                manager.enable_auto_cpu_offload(device="cuda", memory_reserve_margin="12GB")
+                self.components_manager = manager
+                self.pipe = pipe
+                _say("MiniMax-H3 已就绪（模式：A100-80GB BF16 动态卸载）", 100)
+            else:
+                # Official low-VRAM / A100-40GB (~85 GB RAM) recipe: INT8 TorchAO + streamed block-level group offloading,
+                # with 4-bit NF4 fallback when host RAM is tighter or torchao is unavailable.
+                pipe = ModularPipeline.from_pretrained(base_str, local_files_only=True)
+                loaded_quant = False
+                quant_mode_label = ""
+
+                if ram_gb >= 72.0:
+                    try:
+                        from diffusers import TorchAoConfig
+                        from torchao.quantization import Int8WeightOnlyConfig
+                        from transformers import TorchAoConfig as TransformersTorchAoConfig
+
+                        _say("正在按 A100-40GB 官方 INT8 量化加载 MiniMax-H3 Transformer (33B)...", 52)
+                        transformer = MiniMaxH3Transformer3DModel.from_pretrained(
+                            base_str,
+                            subfolder="transformer",
+                            torch_dtype=torch.bfloat16,
+                            quantization_config=TorchAoConfig(
+                                Int8WeightOnlyConfig(version=2),
+                                modules_to_not_convert=[
+                                    "proj_in",
+                                    "audio_proj_in",
+                                    "context_embedder",
+                                    "time_embedder",
+                                    "time_proj",
+                                    "token_refiner",
+                                    "norm_out",
+                                    "proj_out",
+                                    "audio_proj_out",
+                                ],
+                            ),
+                            low_cpu_mem_usage=False,
+                            local_files_only=True,
+                        )
+                        _say("正在按 INT8 量化加载 MiniMax-H3 Qwen3-VL 条件编码器 (32B)...", 70)
+                        text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
+                            base_str,
+                            subfolder="text_encoder",
+                            torch_dtype=torch.bfloat16,
+                            quantization_config=TransformersTorchAoConfig(
+                                Int8WeightOnlyConfig(version=2),
+                                modules_to_not_convert=[
+                                    "model.visual",
+                                    "model.language_model.embed_tokens",
+                                    "model.language_model.norm",
+                                    "lm_head",
+                                ],
+                            ),
+                            local_files_only=True,
+                        )
+                        pipe.update_components(transformer=transformer, text_encoder=text_encoder)
+                        loaded_quant = True
+                        quant_mode_label = "INT8 流式分块卸载"
+                    except Exception as exc:
+                        print(f"[PrismWorker] MiniMax-H3 TorchAO INT8 加载失败，回退至 4-bit NF4：{exc}")
+
+                if not loaded_quant:
+                    from diffusers import BitsAndBytesConfig as DiffBnbConfig
+                    from transformers import BitsAndBytesConfig as TfBnbConfig
+
+                    _say("正在按 4-bit NF4 极致压缩加载 MiniMax-H3 Transformer (33B)...", 55)
+                    transformer = MiniMaxH3Transformer3DModel.from_pretrained(
+                        base_str,
+                        subfolder="transformer",
+                        quantization_config=DiffBnbConfig(
+                            load_in_4bit=True,
+                            bnb_4bit_quant_type="nf4",
+                            bnb_4bit_compute_dtype=torch.bfloat16,
+                            bnb_4bit_use_double_quant=True,
+                        ),
+                        torch_dtype=torch.bfloat16,
+                        local_files_only=True,
+                    )
+                    _say("正在按 4-bit NF4 压缩加载 MiniMax-H3 Qwen3-VL 条件编码器...", 72)
+                    text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
+                        base_str,
+                        subfolder="text_encoder",
+                        quantization_config=TfBnbConfig(
+                            load_in_4bit=True,
+                            bnb_4bit_quant_type="nf4",
+                            bnb_4bit_compute_dtype=torch.bfloat16,
+                            bnb_4bit_use_double_quant=True,
+                        ),
+                        torch_dtype=torch.bfloat16,
+                        local_files_only=True,
+                    )
+                    pipe.update_components(transformer=transformer, text_encoder=text_encoder)
+                    quant_mode_label = "4-bit NF4 压缩卸载"
+
+                _say("正在组装 MiniMax-H3 视频/音频 VAE 与流式卸载通道...", 86)
+                pipe.load_components(
+                    workflow="fl2va",
+                    pretrained_model_name_or_path=base_str,
+                    local_files_only=True,
+                    dtype=torch.bfloat16,
+                )
+                pipe.transformer.requires_grad_(False)
+                pipe.text_encoder.requires_grad_(False)
+
+                use_stream = quant_mode_label.startswith("INT8")
+                offload_kw = dict(
+                    onload_device=torch.device("cuda"),
+                    offload_device=torch.device("cpu"),
+                    use_stream=use_stream,
+                )
+                pipe.transformer.enable_group_offload(
+                    offload_type="block_level", num_blocks_per_group=1, **offload_kw
+                )
+                apply_group_offloading(
+                    pipe.text_encoder.model if hasattr(pipe.text_encoder, "model") else pipe.text_encoder,
+                    offload_type="leaf_level",
+                    **offload_kw,
+                )
+                if vram_gb >= 20.0:
+                    pipe.vae.to("cuda")
+                    pipe.audio_vae.to("cuda")
+                else:
+                    apply_group_offloading(
+                        pipe.vae,
+                        offload_type="leaf_level",
+                        onload_device=torch.device("cuda"),
+                        offload_device=torch.device("cpu"),
+                    )
+                    pipe.audio_vae.to("cuda")
+                self.pipe = pipe
+                _say(f"MiniMax-H3 已就绪（模式：{quant_mode_label}）", 100)
 
         elif kind == "llm_chat":
             import torch
@@ -1222,8 +1461,111 @@ class PrismColabWorker:
                 )
                 resp.raise_for_status()
 
+            elif self.loaded_pipeline_kind == "minimax_h3":
+                # MiniMax-H3 synchronized audio + video (24 fps, 5–15s, multiples of 32)
+                from diffusers.utils.export_utils import encode_video, export_to_video
+
+                raw_w = int(params.get("width") or 960)
+                raw_h = int(params.get("height") or 544)
+                width = max(256, int(round(raw_w / 32.0)) * 32)
+                height = max(256, int(round(raw_h / 32.0)) * 32)
+                steps = max(10, min(50, int(params.get("steps") or 25)))
+                seed = int(params.get("seed") or 42)
+                # Snap num_frames into valid [124, 362] aligned to 17 * n + 5 (5.2s – 15.1s @ 24fps)
+                req_frames = int(params.get("num_frames") or 124)
+                clamped_f = max(124, min(362, req_frames))
+                n_idx = max(7, min(21, int(round((clamped_f - 5) / 17.0))))
+                num_frames = 17 * n_idx + 5
+                fps = 24
+
+                generator = torch.Generator(device="cpu").manual_seed(seed)
+                self._report_job_progress(
+                    job_id,
+                    "running",
+                    38,
+                    f"开始 MiniMax-H3 音画同步推理（{width}×{height}，{num_frames} 帧 ≈{num_frames / 24.0:.1f}s，{steps} 步）",
+                )
+
+                month_dir = active_outputs_root() / dt.datetime.now().strftime("%Y-%m")
+                month_dir.mkdir(parents=True, exist_ok=True)
+
+                call_kwargs: dict[str, Any] = {
+                    "prompt": job["prompt"],
+                    "width": width,
+                    "height": height,
+                    "num_frames": num_frames,
+                    "num_inference_steps": steps,
+                    "generator": generator,
+                    "output": ["videos", "audio", "sampling_rate"],
+                }
+                if task_type == "i2v":
+                    input_imgs = self._load_input_images(job)
+                    if not input_imgs:
+                        raise RuntimeError("图生视频缺少首帧参考图")
+                    call_kwargs["image"] = input_imgs[0]
+                    if len(input_imgs) >= 2:
+                        call_kwargs["last_image"] = input_imgs[1]
+
+                # Hook video scheduler.step to stream live denoising progress & honor instant cancellation
+                orig_step = self.pipe.scheduler.step
+                step_counter = [0]
+                total_eval_steps = max(1, steps - 1)
+
+                def _hooked_step(*s_args, **s_kwargs):
+                    self._check_cancelled(job_id)
+                    out = orig_step(*s_args, **s_kwargs)
+                    step_counter[0] += 1
+                    pct = 38 + int((step_counter[0] / total_eval_steps) * 52)
+                    self._report_job_progress(
+                        job_id,
+                        "running",
+                        min(91, pct),
+                        f"MiniMax-H3 音画同步去噪：第 {step_counter[0]} / {total_eval_steps} 步",
+                    )
+                    return out
+
+                self.pipe.scheduler.step = _hooked_step
+                try:
+                    results = self.pipe(**call_kwargs)
+                finally:
+                    self.pipe.scheduler.step = orig_step
+
+                self._check_cancelled(job_id)
+                self._report_job_progress(job_id, "uploading", 94, "音画渲染完成，正在合成 32kHz 立体声 MP4 并回传...")
+
+                video_frames = results["videos"][0]
+                audio_wave = results["audio"][0] if results.get("audio") is not None else None
+                sample_rate = int(results.get("sampling_rate") or 32000)
+
+                drive_file = month_dir / f"{task_type}_{job_id}.mp4"
+                if audio_wave is not None:
+                    encode_video(
+                        video_frames,
+                        fps=fps,
+                        output_path=str(drive_file),
+                        audio=audio_wave,
+                        audio_sample_rate=sample_rate,
+                    )
+                else:
+                    export_to_video(video_frames, str(drive_file), fps=fps)
+
+                with drive_file.open("rb") as vf:
+                    resp = self.session.post(
+                        f"{self.base_url}/api/worker/jobs/{job_id}/artifact",
+                        files={"file": (drive_file.name, vf, "video/mp4")},
+                        data={
+                            "media_type": "video",
+                            "drive_path": str(drive_file),
+                            "width": str(width),
+                            "height": str(height),
+                            "duration_sec": str(round(num_frames / float(fps), 2)),
+                        },
+                        timeout=300,
+                    )
+                    resp.raise_for_status()
+
             else:
-                # Video T2V / I2V
+                # Video T2V / I2V (Wan2.1 / LTX-Video)
                 from diffusers.utils import export_to_video
 
                 width = int(params.get("width") or 832)

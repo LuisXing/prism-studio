@@ -10,7 +10,7 @@
 
 - **五合一视觉 + 文字创作工作台（`/`）**：
   - 支持 **T2I 文生图**、**I2I 多参考图编辑**、**T2V 文生视频**、**I2V 首帧图生视频**、**原生透明通道 RGBA PNG** 与 **无审查 AI 文字对话（Chat）**。
-  - 视觉模型：`Qwen-Image 2.1`（官方 / 去审查版）、`FLUX.1-schnell`、`Wan2.1-T2V-1.3B`、`LTX-Video`、`Wan2.1-I2V-14B`；默认支持 **BF16 → 8-bit 量化（`bitsandbytes`）**，单张 **NVIDIA L4 (24GB)** 即可整卡稳跑 `Qwen-Image 2.1`。
+  - 视觉与音画模型：`Qwen-Image 2.1`（官方 / 去审查版）、`FLUX.1-schnell`、`MiniMax-H3`（A100 音画同步 32kHz 立体声文生/首尾帧图生视频）、`Wan2.1-T2V-1.3B`、`LTX-Video`、`Wan2.1-I2V-14B`；默认支持 **BF16 → 8-bit 量化（`bitsandbytes` / `torchao`）** 与临时盘自动缓存清理。
   - 文字大模型（按当前显卡自动匹配两档）：
     - **标准档**：`Huihui-Qwen3-8B-abliterated-v2`（适配 T4 16GB 4-bit / L4 24GB 8-bit）
     - **旗舰档**：`Huihui-Qwen3.8-27B-abliterated`（适配 A100 80GB 满血 BF16 / A100 40GB 8-bit / L4 24GB 4-bit）

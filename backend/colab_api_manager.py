@@ -63,7 +63,7 @@ ACCEL_META: dict[str, dict[str, Any]] = {
         "ram_total_mb": 85504,
         "est_cu_hr": 7.0,
         "supported_tasks": ["t2i", "i2i", "t2v", "i2v", "chat"],
-        "tier_label": "旗舰高速卡（极速 2K / 27B 旗舰对话 / 14B 视频）",
+        "tier_label": "旗舰高速卡（极速 2K / MiniMax-H3 音画视频 / 27B 对话）",
     },
     "H100": {
         "gpu_name": "NVIDIA H100 · 80GB",
@@ -704,6 +704,10 @@ try:
         needed.append("safetensors>=0.8.0")
     if _ver_tuple("bitsandbytes") < (0, 45, 0):
         needed.append("bitsandbytes>=0.45.0")
+    if _ver_tuple("torchao") < (0, 15, 0):
+        needed.append("torchao>=0.15.0")
+    if _ver_tuple("av") == (0, 0, 0):
+        needed.append("av")
     for p in ("pillow", "psutil", "requests"):
         if _ver_tuple(p) == (0, 0, 0):
             needed.append(p)
@@ -711,7 +715,11 @@ try:
     need_diff = False
     try:
         import diffusers
-        if not hasattr(diffusers, "QwenImage21Pipeline"):
+        if (
+            not hasattr(diffusers, "QwenImage21Pipeline")
+            or not hasattr(diffusers, "MiniMaxH3Transformer3DModel")
+            or not hasattr(diffusers, "ComponentsManager")
+        ):
             need_diff = True
     except Exception:
         need_diff = True
