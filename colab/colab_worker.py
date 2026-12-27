@@ -1741,11 +1741,12 @@ class PrismColabWorker:
                 except Exception:
                     pass
 
-    def run_forever(self) -> None:
+    def run_forever(self, *, already_registered: bool = False) -> None:
         setup_drive_env()
-        self.register()
-        threading.Thread(target=self._bg_heartbeat_loop, daemon=True).start()
-        print("[PrismWorker] 开始轮询 Prism Studio 调度中台（后台 10s 保活已开启）...")
+        if not already_registered:
+            self.register()
+            threading.Thread(target=self._bg_heartbeat_loop, daemon=True).start()
+        print("[PrismWorker] 开始轮询 Prism Studio 调度中台（后台 5s 保活已开启）...")
         while True:
             try:
                 resp = self.session.post(
@@ -1788,7 +1789,19 @@ def start_colab_worker(
         quantize_8bit=quantize_8bit,
     )
     setup_drive_env()
+    # Register & start background heartbeat BEFORE preloading so UI immediately shows real GPU online
+    # and large model preloads (30-134 GB) never trip the 270s boot-registration timeout!
+    if preload_model:
+        worker.status = "loading"
+        worker.status_message = f"正在预加载模型：{preload_model}..."
+    worker.register()
+    threading.Thread(target=worker._bg_heartbeat_loop, daemon=True).start()
     if preload_model:
         print(f"[PrismWorker] 正在预加载初始模型：{preload_model}")
-        worker.load_model(preload_model)
-    worker.run_forever()
+        try:
+            worker.load_model(preload_model)
+        except Exception as exc:
+            worker.status = "online"
+            worker.status_message = f"预加载失败（可重试）：{exc}"
+            traceback.print_exc()
+    worker.run_forever(already_registered=True)

@@ -1127,6 +1127,10 @@ async def start_colab_runtime(
         last_log_seen = ""
         while time.monotonic() < deadline:
             await asyncio.sleep(3.0)
+            boot_cur = _BOOTING_ACCELS.get(acc)
+            if not boot_cur or boot_cur.get("runtime_name") != rname:
+                # This runtime was intentionally stopped/replaced (e.g. swapped to another GPU)
+                return {"ok": False, "aborted": True, "runtime_name": rname, "accelerator": acc}
             workers = list_workers()
             matched = next(
                 (
@@ -1196,23 +1200,26 @@ async def start_colab_runtime(
             "worker_id": registered_wid,
         }
     except Exception as exc:
-        err_msg = str(exc)
-        client_msg = _friendly_client_error(err_msg, acc)
-        fail_entry = {
-            "state": "failed",
-            "stage": client_msg,
-            "progress": _BOOTING_ACCELS.get(acc, {}).get("progress", 0),
-            "step_index": _BOOTING_ACCELS.get(acc, {}).get("step_index", 1),
-            "started_ts": started_ts,
-            "log_tail": _BOOTING_ACCELS.get(acc, {}).get("log_tail", ""),
-            "error": err_msg,
-        }
-        _save_boot_status(acc, fail_entry)
-        save_colab_api_state({"last_error": err_msg})
-        _update_queued_jobs_stage(client_msg)
+        boot_cur = _BOOTING_ACCELS.get(acc)
+        if boot_cur and boot_cur.get("started_ts") == started_ts:
+            err_msg = str(exc)
+            client_msg = _friendly_client_error(err_msg, acc)
+            fail_entry = {
+                "state": "failed",
+                "stage": client_msg,
+                "progress": boot_cur.get("progress", 0),
+                "step_index": boot_cur.get("step_index", 1),
+                "started_ts": started_ts,
+                "log_tail": boot_cur.get("log_tail", ""),
+                "error": err_msg,
+            }
+            _save_boot_status(acc, fail_entry)
+            save_colab_api_state({"last_error": err_msg})
+            _update_queued_jobs_stage(client_msg)
         raise
     finally:
-        _BOOTING_ACCELS.pop(acc, None)
+        if _BOOTING_ACCELS.get(acc, {}).get("started_ts") == started_ts:
+            _BOOTING_ACCELS.pop(acc, None)
 
 
 async def stop_colab_runtime(runtime_name: str) -> dict[str, Any]:
@@ -1226,7 +1233,23 @@ async def stop_colab_runtime(runtime_name: str) -> dict[str, Any]:
     state = load_colab_api_state()
     rmap = dict(state.get("runtime_worker_map") or {})
     meta = rmap.pop(rname, None)
-    save_colab_api_state({"runtime_worker_map": rmap})
+
+    # Clear any stale booting/progress card for the stopped accelerator immediately
+    stopped_accs: set[str] = set()
+    if meta and meta.get("accelerator"):
+        stopped_accs.add(str(meta["accelerator"]).upper())
+    for k_acc, binfo in list(_BOOTING_ACCELS.items()):
+        if binfo.get("runtime_name") == rname:
+            stopped_accs.add(k_acc.upper())
+    bs = dict(state.get("boot_status") or {})
+    for k_acc, binfo in list(bs.items()):
+        if isinstance(binfo, dict) and binfo.get("runtime_name") == rname:
+            stopped_accs.add(k_acc.upper())
+    for k_acc in stopped_accs:
+        _BOOTING_ACCELS.pop(k_acc, None)
+        bs.pop(k_acc, None)
+
+    save_colab_api_state({"runtime_worker_map": rmap, "boot_status": bs})
     if meta and meta.get("worker_id"):
         old_wid = meta["worker_id"]
         try:
