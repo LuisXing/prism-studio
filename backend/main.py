@@ -289,6 +289,7 @@ class WorkerRegisterRequest(BaseModel):
     ram_total_mb: int = 0
     drive_free_gb: float | None = None
     loaded_model_id: str | None = None
+    loading_model_id: str | None = None
     installed_models: list[str] = Field(default_factory=list)
     supported_tasks: list[str] = Field(default_factory=lambda: ["t2i", "i2i", "t2v", "i2v", "chat"])
     status: str = "online"
@@ -297,7 +298,7 @@ class WorkerRegisterRequest(BaseModel):
 
 
 class WorkerCommandCreateRequest(BaseModel):
-    action: str = Field(..., pattern="^(load_model|unload_model|download_model|refresh_inventory)$")
+    action: str = Field(..., pattern="^(boot_only|load_model|unload_model|download_model|refresh_inventory)$")
     model_id: str | None = None
     load_mode: str = "auto"
 
@@ -579,6 +580,18 @@ async def api_send_worker_command(
     if is_colab_auto_worker_id(worker_id):
         if not perms.get("allow_auto_boot", True):
             raise HTTPException(status_code=403, detail="当前访问链接未开放自动开机权限，请等待管理员手动开机")
+        if req.action == "boot_only":
+            acc = pick_best_colab_accelerator("", worker_id) or worker_id.replace("colab-auto-", "").upper() or "L4"
+            cmd_id = f"cmd_{uuid.uuid4().hex[:10]}"
+            cmd = create_command(
+                cmd_id,
+                worker_id,
+                req.action,
+                {"provider": "colab_auto", "accelerator": acc},
+            )
+            update_command(cmd_id, "running", 15, f"正在通过云端算力 API 启动 {acc} 显卡（纯空卡上线，不预加载模型）...")
+            asyncio.create_task(_bg_start_colab_runtime(acc, preload_model=None, triggered_by="manual_boot", cmd_id=cmd_id))
+            return {"command": cmd}
         if req.action == "load_model":
             if not req.model_id or req.model_id not in MODEL_MAP:
                 raise HTTPException(status_code=400, detail="无效的模型 ID")
@@ -593,7 +606,7 @@ async def api_send_worker_command(
             update_command(cmd_id, "running", 15, f"正在通过云端算力 API 启动 {acc} 显卡并预加载 {req.model_id}...")
             asyncio.create_task(_bg_start_colab_runtime(acc, preload_model=req.model_id, triggered_by="warmup", cmd_id=cmd_id))
             return {"command": cmd}
-        raise HTTPException(status_code=400, detail="该显卡尚未开机，提交生成或点击预热显卡将自动唤醒")
+        raise HTTPException(status_code=400, detail="该显卡尚未开机，点击「立即开机」或提交任务将自动唤醒")
 
     if is_modal_worker_id(worker_id):
         if req.action in ("load_model", "download_model") and (not req.model_id or req.model_id not in MODEL_MAP):
@@ -633,15 +646,17 @@ async def api_send_worker_command(
             }
         )
 
-    # Deduplicate identical pending commands so repeated clicks never pile up delayed unloads/loads
+    # Deduplicate identical pending commands & supersede stale pending load/unload commands when user overrides
     for existing_cmd in list_commands(limit=15):
+        if existing_cmd.get("worker_id") != worker_id or existing_cmd.get("status") != "pending":
+            continue
         if (
-            existing_cmd.get("worker_id") == worker_id
-            and existing_cmd.get("action") == req.action
-            and existing_cmd.get("status") == "pending"
+            existing_cmd.get("action") == req.action
             and (existing_cmd.get("payload") or {}).get("model_id") == payload.get("model_id")
         ):
             return {"command": existing_cmd}
+        if req.action in ("unload_model", "load_model") and existing_cmd.get("action") in ("unload_model", "load_model"):
+            update_command(existing_cmd["command_id"], "failed", 0, "已被新的模型切换/中止指令替代")
 
     cmd_id = f"cmd_{uuid.uuid4().hex[:10]}"
     cmd = create_command(cmd_id, worker_id, req.action, payload)
@@ -1321,6 +1336,32 @@ def api_colab_connect_info(request: Request, x_admin_pin: str | None = Header(de
     }
 
 
+def _should_abort_loading(req: WorkerRegisterRequest) -> bool:
+    """Return True if a worker doing a standalone model preload/warmup should abort immediately."""
+    if req.status != "loading" or req.current_job_id:
+        return False
+    for cmd in list_commands(limit=15):
+        if cmd.get("worker_id") != req.worker_id or cmd.get("status") != "pending":
+            continue
+        act = cmd.get("action")
+        if act == "unload_model":
+            return True
+        if act == "load_model":
+            want_mid = (cmd.get("payload") or {}).get("model_id")
+            if not req.loading_model_id or (want_mid and want_mid != req.loading_model_id):
+                return True
+    if req.loading_model_id:
+        for job in list_jobs(limit=15):
+            if job.get("status") != "queued":
+                continue
+            target_wid = job.get("target_worker_id")
+            if target_wid and target_wid != req.worker_id:
+                continue
+            if job.get("model_id") and job.get("model_id") != req.loading_model_id:
+                return True
+    return False
+
+
 # ---------- Worker Protocol Endpoints (Called Outbound by Colab / Modal / RunPod) ----------
 @app.post("/api/worker/register")
 def worker_register(
@@ -1328,14 +1369,20 @@ def worker_register(
     x_worker_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
     _require_worker_auth(x_worker_token)
-    worker = upsert_worker(req.model_dump())
+    worker = upsert_worker(req.model_dump(exclude={"loading_model_id"}))
     touch_colab_activity(req.worker_id, req.name)
     cancel_current = False
     if req.current_job_id:
         cur_job = get_job(req.current_job_id)
         if cur_job and cur_job.get("status") == "cancelled":
             cancel_current = True
-    return {"ok": True, "worker": worker, "cancel_current_job": cancel_current}
+    abort_loading = _should_abort_loading(req)
+    return {
+        "ok": True,
+        "worker": worker,
+        "cancel_current_job": cancel_current,
+        "abort_loading": abort_loading,
+    }
 
 
 @app.post("/api/worker/heartbeat")
@@ -1344,13 +1391,14 @@ def worker_heartbeat(
     x_worker_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
     _require_worker_auth(x_worker_token)
-    worker = upsert_worker(req.model_dump())
+    worker = upsert_worker(req.model_dump(exclude={"loading_model_id"}))
 
     cancel_current = False
     if req.current_job_id:
         cur_job = get_job(req.current_job_id)
         if cur_job and cur_job.get("status") == "cancelled":
             cancel_current = True
+    abort_loading = _should_abort_loading(req)
 
     if req.status in ("busy", "loading") or req.current_job_id:
         touch_colab_activity(req.worker_id, req.name)
@@ -1385,6 +1433,7 @@ def worker_heartbeat(
         "command": next_command,
         "job": next_job,
         "cancel_current_job": cancel_current,
+        "abort_loading": abort_loading,
     }
 
 

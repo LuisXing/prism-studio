@@ -485,6 +485,10 @@ class _JobCancelled(Exception):
     """Raised immediately inside worker when user cancels an active job."""
 
 
+class _LoadingAborted(Exception):
+    """Raised immediately inside worker when user aborts/overrides a standalone model load."""
+
+
 class PrismColabWorker:
     def __init__(
         self,
@@ -507,6 +511,7 @@ class PrismColabWorker:
         self.session.headers.update({"X-Worker-Token": self.token})
 
         self.loaded_model_id: str | None = None
+        self.loading_model_id: str | None = None
         self.loaded_pipeline_kind: str | None = None
         self.pipe: Any = None
         self.aux_pipe: Any = None  # e.g., I2V variant when LTX supports both
@@ -517,6 +522,7 @@ class PrismColabWorker:
         self.status_message = "就绪，等待前端任务"
         self.current_job_id: str | None = None
         self._cancelled_jobs: set[str] = set()
+        self._abort_loading_flag: bool = False
 
     def _is_cancelled(self, job_id: str | None) -> bool:
         return bool(job_id and job_id in self._cancelled_jobs)
@@ -524,6 +530,12 @@ class PrismColabWorker:
     def _check_cancelled(self, job_id: str | None) -> None:
         if self._is_cancelled(job_id):
             raise _JobCancelled(f"Job {job_id} cancelled by user")
+
+    def _check_abort_current_load(self) -> None:
+        if self.current_job_id and self._is_cancelled(self.current_job_id):
+            raise _JobCancelled(f"Job {self.current_job_id} cancelled by user")
+        if not self.current_job_id and self._abort_loading_flag:
+            raise _LoadingAborted("Model loading aborted by user command or newer task")
 
     def _payload(self) -> dict[str, Any]:
         hw = probe_gpu_stats()
@@ -533,6 +545,7 @@ class PrismColabWorker:
             "provider": self.provider,
             **hw,
             "loaded_model_id": self.loaded_model_id,
+            "loading_model_id": self.loading_model_id,
             "installed_models": scan_installed_models(),
             "supported_tasks": ["t2i", "i2i", "t2v", "i2v", "chat"],
             "status": self.status,
@@ -601,7 +614,7 @@ class PrismColabWorker:
         os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
         local_dest.mkdir(parents=True, exist_ok=True)
 
-        self._check_cancelled(self.current_job_id)
+        self._check_abort_current_load()
 
         dl_kwargs: dict[str, Any] = {
             "repo_id": repo_id,
@@ -646,9 +659,7 @@ class PrismColabWorker:
 
         try:
             while proc.poll() is None:
-                if self._is_cancelled(self.current_job_id):
-                    _kill_child()
-                    raise _JobCancelled(f"Cancelled download of {repo_id}")
+                self._check_abort_current_load()
                 now = time.time()
                 if report_fn and (now - last_report_ts) >= 2.0:
                     cur = dir_size_bytes(local_dest, exclude_hf_cache=True)
@@ -665,7 +676,7 @@ class PrismColabWorker:
                             report_fn(
                                 f"正在通过 Xet 极速通道拉取 {repo_id.split('/')[-1]}：{gb:.1f} GB ({speed_mbs:.0f} MB/s)"
                             )
-                    except _JobCancelled:
+                    except (_JobCancelled, _LoadingAborted):
                         _kill_child()
                         raise
                     last_report_ts = now
@@ -675,7 +686,7 @@ class PrismColabWorker:
             if proc.returncode != 0:
                 tail = (stderr_txt or "").strip().splitlines()[-3:]
                 raise RuntimeError(f"snapshot_download 退出码 {proc.returncode}: {' | '.join(tail)}")
-        except _JobCancelled:
+        except (_JobCancelled, _LoadingAborted):
             _kill_child()
             raise
         except Exception:
@@ -774,7 +785,7 @@ class PrismColabWorker:
             )
             ready_flag.write_text("huggingface_xet", encoding="utf-8")
             return local_dest
-        except _JobCancelled:
+        except (_JobCancelled, _LoadingAborted):
             raise
         except Exception as exc:
             print(f"[PrismWorker] HuggingFace 极速拉取失败，回退至 Google Drive API ({local_dir_name})：{exc}")
@@ -801,14 +812,29 @@ class PrismColabWorker:
             if not base_drive.exists():
                 raise RuntimeError(f"云盘缺少模型权重 {base_drive}，请先在前端点击「Colab 拉取」下载该模型。")
 
+        self._abort_loading_flag = False
+        self.loading_model_id = model_id
         self.status = "loading"
         self.status_message = f"正在切换模型：{model_id}"
         self.unload_model()
 
+        try:
+            self._load_model_inner(model_id, spec, progress_cb=progress_cb)
+        except (_JobCancelled, _LoadingAborted):
+            self.unload_model()
+            self.status = "online"
+            self.status_message = "已中止模型加载，显存已释放"
+            self._abort_loading_flag = False
+            raise
+        finally:
+            self.loading_model_id = None
+
+    def _load_model_inner(self, model_id: str, spec: dict[str, Any], progress_cb=None) -> None:
         hw = probe_gpu_stats()
         vram_mb = hw["vram_total_mb"]
 
         def _say(msg: str, pct: int = 20):
+            self._check_abort_current_load()
             self.status_message = msg
             if progress_cb:
                 progress_cb(pct, msg)
@@ -831,7 +857,7 @@ class PrismColabWorker:
                     est_gb=float(spec.get("est_headless_gb") or 30.8),
                     report_fn=lambda m: _say(m, 30),
                 )
-            except _JobCancelled:
+            except (_JobCancelled, _LoadingAborted):
                 raise
             except Exception:
                 use_unified_headless = False
@@ -914,6 +940,8 @@ class PrismColabWorker:
                     self.pipe = pipe
                     loaded_8bit = True
                     _say("Qwen-Image-2.1 已就绪（模式：8-bit 整卡量化加速）", 100)
+                except (_JobCancelled, _LoadingAborted):
+                    raise
                 except Exception as exc:
                     print(f"[PrismWorker] 8-bit 量化加载回退至 BF16 Offload：{exc}")
 
@@ -1072,6 +1100,8 @@ class PrismColabWorker:
                         pipe.update_components(transformer=transformer, text_encoder=text_encoder)
                         loaded_quant = True
                         quant_mode_label = "去审查 INT8 流式分块卸载"
+                    except (_JobCancelled, _LoadingAborted):
+                        raise
                     except Exception as exc:
                         print(f"[PrismWorker] MiniMax-H3 TorchAO INT8 加载失败，回退至 4-bit NF4：{exc}")
 
@@ -1230,6 +1260,7 @@ class PrismColabWorker:
         else:
             raise RuntimeError(f"暂未实现的管道类型：{kind}")
 
+        self._check_abort_current_load()
         self.loaded_model_id = model_id
         self.loaded_pipeline_kind = kind
         self.status = "online"
@@ -1369,6 +1400,12 @@ class PrismColabWorker:
                 self.download_model(mid, _upd)
                 self.status = "online"
                 self.status_message = "下载完成，就绪"
+        except _LoadingAborted:
+            self.status = "online"
+            self.status_message = "已按用户操作中止加载，等待新指令"
+            self._abort_loading_flag = False
+            _upd("failed", 0, "已按用户操作中止加载")
+            print(f"[PrismWorker] 指令 {cid} ({action}) 已被用户中止")
         except Exception as exc:
             self.status = "online"
             self.status_message = f"指令失败：{exc}"
@@ -1797,15 +1834,18 @@ class PrismColabWorker:
             self.status_message = f"就绪（当前显存模型：{self.loaded_model_id or '无'}）"
 
     def _bg_heartbeat_loop(self) -> None:
-        """Keep worker online, report live VRAM/status, and detect user cancellations promptly."""
+        """Keep worker online, report live VRAM/status, and detect user cancellations/load aborts promptly."""
         while True:
-            time.sleep(5.0)
+            time.sleep(2.5)
             if self.status in ("loading", "busy"):
                 try:
                     resp = self.session.post(f"{self.base_url}/api/worker/register", json=self._payload(), timeout=12)
-                    if resp.status_code == 200 and self.current_job_id:
-                        if resp.json().get("cancel_current_job"):
+                    if resp.status_code == 200:
+                        rdata = resp.json()
+                        if self.current_job_id and rdata.get("cancel_current_job"):
                             self._cancelled_jobs.add(self.current_job_id)
+                        if not self.current_job_id and self.status == "loading" and rdata.get("abort_loading"):
+                            self._abort_loading_flag = True
                 except Exception:
                     pass
 
@@ -1868,6 +1908,11 @@ def start_colab_worker(
         print(f"[PrismWorker] 正在预加载初始模型：{preload_model}")
         try:
             worker.load_model(preload_model)
+        except _LoadingAborted:
+            print(f"[PrismWorker] 初始预加载 {preload_model} 已被用户中止，立即进入指令调度循环")
+            worker.status = "online"
+            worker.status_message = "已中止初始预加载，等待指令"
+            worker._abort_loading_flag = False
         except Exception as exc:
             worker.status = "online"
             worker.status_message = f"预加载失败（可重试）：{exc}"

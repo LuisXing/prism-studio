@@ -225,7 +225,7 @@ export const api = {
 
   sendWorkerCommand: (
     workerId: string,
-    body: { action: 'load_model' | 'unload_model' | 'download_model' | 'refresh_inventory'; model_id?: string; load_mode?: string },
+    body: { action: 'boot_only' | 'load_model' | 'unload_model' | 'download_model' | 'refresh_inventory'; model_id?: string; load_mode?: string },
   ) =>
     req<{ command: WorkerCommand }>(`/api/workers/${encodeURIComponent(workerId)}/command`, {
       method: 'POST',
