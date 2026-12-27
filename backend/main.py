@@ -608,12 +608,12 @@ async def api_send_worker_command(
         raise HTTPException(status_code=404, detail="找不到该算力节点")
     if worker["status"] == "offline":
         raise HTTPException(status_code=409, detail="该算力节点当前离线")
-    if worker["status"] == "busy" and worker.get("current_job_id"):
+    if worker["status"] in ("busy", "loading") and worker.get("current_job_id"):
         cur_job = get_job(worker["current_job_id"])
         if cur_job and cur_job.get("status") not in ("completed", "failed", "cancelled"):
             raise HTTPException(
                 status_code=409,
-                detail="当前显卡正在执行创作任务，请先在创作台点击「取消任务」或等当前任务完成后，再切换模型或释放显存。",
+                detail="当前显卡正在下载模型或执行创作任务，请先在创作台点击「取消任务」或等当前任务完成后，再切换模型或释放显存。",
             )
 
     payload: dict[str, Any] = {"load_mode": req.load_mode}

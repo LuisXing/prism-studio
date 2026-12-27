@@ -15,6 +15,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -59,15 +60,26 @@ KNOWN_MODELS: dict[str, dict[str, Any]] = {
     "flux-1-schnell": {
         "pipeline_kind": "flux_schnell",
         "repo_id": "black-forest-labs/FLUX.1-schnell",
-        "est_headless_gb": 23.8,
+        "est_headless_gb": 31.4,
         "extra_repo_id": None,
         "local_dir_name": "FLUX.1-schnell",
         "extra_dir_name": None,
+        # Skip 22.5 GB duplicate root standalone flux1-schnell.safetensors / ae.safetensors
+        "allow_patterns": [
+            "model_index.json",
+            "transformer/*",
+            "text_encoder/*",
+            "text_encoder_2/*",
+            "vae/*",
+            "tokenizer/*",
+            "tokenizer_2/*",
+            "scheduler/*",
+        ],
     },
     "wan2.1-t2v-1.3b": {
         "pipeline_kind": "wan_t2v",
         "repo_id": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
-        "est_headless_gb": 14.5,
+        "est_headless_gb": 27.0,
         "extra_repo_id": None,
         "local_dir_name": "Wan2.1-T2V-1.3B-Diffusers",
         "extra_dir_name": None,
@@ -75,15 +87,25 @@ KNOWN_MODELS: dict[str, dict[str, Any]] = {
     "ltx-video": {
         "pipeline_kind": "ltx_video",
         "repo_id": "Lightricks/LTX-Video",
-        "est_headless_gb": 11.5,
+        "est_headless_gb": 26.5,
         "extra_repo_id": None,
         "local_dir_name": "LTX-Video",
         "extra_dir_name": None,
+        # CRITICAL: Lightricks/LTX-Video root holds ~210 GB of standalone ComfyUI checkpoints!
+        # Only pull the ~26.5 GB Diffusers pipeline folders.
+        "allow_patterns": [
+            "model_index.json",
+            "transformer/*",
+            "text_encoder/*",
+            "vae/*",
+            "tokenizer/*",
+            "scheduler/*",
+        ],
     },
     "wan2.1-i2v-14b-480p": {
         "pipeline_kind": "wan_i2v",
         "repo_id": "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers",
-        "est_headless_gb": 34.0,
+        "est_headless_gb": 83.9,
         "extra_repo_id": None,
         "local_dir_name": "Wan2.1-I2V-14B-480P-Diffusers",
         "extra_dir_name": None,
@@ -112,7 +134,7 @@ KNOWN_MODELS: dict[str, dict[str, Any]] = {
         "pipeline_kind": "llm_chat",
         "llm_tier": "standard",
         "repo_id": "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
-        "est_headless_gb": 16.4,
+        "est_headless_gb": 15.3,
         "extra_repo_id": None,
         "local_dir_name": "Huihui-Qwen3-8B-abliterated-v2",
         "extra_dir_name": None,
@@ -121,7 +143,7 @@ KNOWN_MODELS: dict[str, dict[str, Any]] = {
         "pipeline_kind": "llm_chat",
         "llm_tier": "flagship",
         "repo_id": "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
-        "est_headless_gb": 55.6,
+        "est_headless_gb": 51.8,
         "extra_repo_id": None,
         "local_dir_name": "Huihui-Qwen3.8-27B-abliterated",
         "extra_dir_name": None,
@@ -572,52 +594,91 @@ class PrismColabWorker:
         est_gb: float = 0.0,
         report_fn=None,
     ) -> None:
-        from huggingface_hub import snapshot_download
-
+        """Run snapshot_download inside a killable child process so user cancellation aborts in <2s."""
         os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
         os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
         local_dest.mkdir(parents=True, exist_ok=True)
 
-        stop_evt = threading.Event()
+        self._check_cancelled(self.current_job_id)
+
+        dl_kwargs: dict[str, Any] = {
+            "repo_id": repo_id,
+            "local_dir": str(local_dest),
+            "max_workers": 16,
+        }
+        if allow_patterns:
+            dl_kwargs["allow_patterns"] = allow_patterns
+        if ignore_patterns:
+            dl_kwargs["ignore_patterns"] = ignore_patterns
+
+        child_code = (
+            "import json, os, sys; "
+            "from huggingface_hub import snapshot_download; "
+            "os.environ['HF_XET_HIGH_PERFORMANCE']='1'; "
+            "os.environ['HF_HUB_ENABLE_HF_TRANSFER']='1'; "
+            "kw = json.loads(sys.argv[1]); "
+            "snapshot_download(**kw)"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code, json.dumps(dl_kwargs)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
         start_ts = time.time()
         start_bytes = dir_size_bytes(local_dest, exclude_hf_cache=True)
+        last_report_ts = 0.0
 
-        def _monitor() -> None:
-            while not stop_evt.wait(2.5):
-                if not report_fn:
-                    continue
-                cur = dir_size_bytes(local_dest, exclude_hf_cache=True)
-                elapsed = max(1.0, time.time() - start_ts)
-                speed_mbs = max(0.0, (cur - start_bytes) / (1024**2) / elapsed)
-                gb = cur / (1024**3)
+        def _kill_child() -> None:
+            if proc.poll() is None:
                 try:
-                    if est_gb > 0:
-                        display_gb = min(gb, est_gb) if gb > est_gb * 1.05 else gb
-                        report_fn(
-                            f"正在通过 Xet 极速通道拉取 {repo_id.split('/')[-1]}：{display_gb:.1f} / {est_gb:.1f} GB ({speed_mbs:.0f} MB/s)"
-                        )
-                    else:
-                        report_fn(f"正在通过 Xet 极速通道拉取 {repo_id.split('/')[-1]}：{gb:.1f} GB ({speed_mbs:.0f} MB/s)")
-                except _JobCancelled:
-                    # Monitor thread cannot abort snapshot_download directly; main thread checks immediately on return
-                    return
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
 
-        mon_t = threading.Thread(target=_monitor, daemon=True)
-        mon_t.start()
         try:
-            dl_kwargs: dict[str, Any] = {
-                "repo_id": repo_id,
-                "local_dir": str(local_dest),
-                "max_workers": 16,
-            }
-            if allow_patterns:
-                dl_kwargs["allow_patterns"] = allow_patterns
-            if ignore_patterns:
-                dl_kwargs["ignore_patterns"] = ignore_patterns
-            snapshot_download(**dl_kwargs)
-        finally:
-            stop_evt.set()
-            mon_t.join(timeout=1.0)
+            while proc.poll() is None:
+                if self._is_cancelled(self.current_job_id):
+                    _kill_child()
+                    raise _JobCancelled(f"Cancelled download of {repo_id}")
+                now = time.time()
+                if report_fn and (now - last_report_ts) >= 2.0:
+                    cur = dir_size_bytes(local_dest, exclude_hf_cache=True)
+                    elapsed = max(1.0, now - start_ts)
+                    speed_mbs = max(0.0, (cur - start_bytes) / (1024**2) / elapsed)
+                    gb = cur / (1024**3)
+                    try:
+                        if est_gb > 0:
+                            display_gb = min(gb, est_gb) if gb > est_gb * 1.05 else gb
+                            report_fn(
+                                f"正在通过 Xet 极速通道拉取 {repo_id.split('/')[-1]}：{display_gb:.1f} / {est_gb:.1f} GB ({speed_mbs:.0f} MB/s)"
+                            )
+                        else:
+                            report_fn(
+                                f"正在通过 Xet 极速通道拉取 {repo_id.split('/')[-1]}：{gb:.1f} GB ({speed_mbs:.0f} MB/s)"
+                            )
+                    except _JobCancelled:
+                        _kill_child()
+                        raise
+                    last_report_ts = now
+                time.sleep(0.5)
+
+            _, stderr_txt = proc.communicate(timeout=5)
+            if proc.returncode != 0:
+                tail = (stderr_txt or "").strip().splitlines()[-3:]
+                raise RuntimeError(f"snapshot_download 退出码 {proc.returncode}: {' | '.join(tail)}")
+        except _JobCancelled:
+            _kill_child()
+            raise
+        except Exception:
+            _kill_child()
+            raise
 
     def _ensure_local_disk_space(
         self,
@@ -709,6 +770,8 @@ class PrismColabWorker:
             )
             ready_flag.write_text("huggingface_xet", encoding="utf-8")
             return local_dest
+        except _JobCancelled:
+            raise
         except Exception as exc:
             print(f"[PrismWorker] HuggingFace 极速拉取失败，回退至 Google Drive API ({local_dir_name})：{exc}")
 
@@ -764,6 +827,8 @@ class PrismColabWorker:
                     est_gb=float(spec.get("est_headless_gb") or 30.8),
                     report_fn=lambda m: _say(m, 30),
                 )
+            except _JobCancelled:
+                raise
             except Exception:
                 use_unified_headless = False
 

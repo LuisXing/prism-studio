@@ -492,6 +492,7 @@ def list_jobs(limit: int = 50, workspace_ids: list[str] | None = None) -> list[d
 
 def update_job(job_id: str, **fields: Any) -> dict[str, Any] | None:
     allowed = {
+        "target_worker_id",
         "assigned_worker_id",
         "status",
         "progress",

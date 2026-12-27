@@ -899,6 +899,8 @@ def _sanitize_client_log_line(line: str) -> str:
 def _friendly_client_error(raw_err: str, acc: str) -> str:
     """Translate raw Google/Colab RPC errors into clean client-facing Chinese without exposing internal provider names."""
     low = (raw_err or "").lower()
+    if "too_many_active_runtimes" in low or "maximum concurrent" in low:
+        return f"当前账号同时仅支持 1 张活跃显卡，且旧显卡上仍有运行中任务；请先取消旧任务或等待完成后再切换至 {acc}。"
     if "no_runtimes" in low or "resource_exhausted" in low or "quota" in low:
         alt = "L4" if acc.upper() != "L4" else "A100"
         return f"当前 {acc} 云端显卡库存暂时紧张（资源满载），建议切换至 {alt} 显卡，或稍后点击重试。"
@@ -909,6 +911,62 @@ def _friendly_client_error(raw_err: str, acc: str) -> str:
     if "不支持分配" in raw_err:
         return f"当前算力池暂不支持 {acc} 档位，请切换其他可用显卡。"
     return f"云端 {acc} 显卡启动遇到临时异常，请点击「重试开机」或切换其他档位显卡。"
+
+
+def _runtime_has_live_uncancelled_job(worker_id: str | None) -> bool:
+    """Return True only when the worker is freshly alive AND executing an uncancelled active job."""
+    if not worker_id:
+        return False
+    workers = {w["worker_id"]: w for w in list_workers()}
+    w = workers.get(worker_id)
+    if not w or w.get("status") == "offline":
+        return False
+    cur_jid = w.get("current_job_id")
+    if not cur_jid:
+        return False
+    for j in list_jobs(limit=50):
+        if j.get("job_id") == cur_jid:
+            return j.get("status") in ("claimed", "loading_model", "running", "uploading")
+    return False
+
+
+async def _try_allocate_colab_runtime(
+    acc: str,
+    spec_entry: dict[str, Any],
+    set_stage_fn,
+) -> dict[str, Any]:
+    """Try all eligible memory shapes (HIGHMEM -> STANDARD) for the requested accelerator."""
+    candidate_keys = list(spec_entry.get("all_keys") or [spec_entry["key"]])
+    last_alloc_exc: Exception | None = None
+    rt_obj: dict[str, Any] | None = None
+    for idx, rspec_key in enumerate(candidate_keys):
+        shape_cn = "高内存" if rspec_key.get("shape") == "SHAPE_HIGHMEM" else "标准内存"
+        if idx == 0:
+            set_stage_fn(f"步骤 1/4 · 正在分配 {spec_entry['gpu_name']}（{shape_cn}，通常需 15–45 秒）...", 14, 1, "allocating")
+        else:
+            set_stage_fn(f"步骤 1/4 · {acc} 高内存库存紧张，自动切换申请 {shape_cn} 规格...", 16, 1, "allocating")
+        try:
+            op = await _colab_request(
+                "POST",
+                f"{COLAB_API_BASE}/runtimes",
+                params={"requestId": str(uuid.uuid4())},
+                json_body={"runtimeSpec": rspec_key},
+                timeout=45.0,
+            )
+            rt_obj = await _wait_operation(op, timeout=210.0)
+            last_alloc_exc = None
+            break
+        except Exception as alloc_exc:
+            last_alloc_exc = alloc_exc
+            err_l = str(alloc_exc).lower()
+            # On concurrency cap, do not bother retrying another shape before closing old runtime
+            if "too_many_active_runtimes" in err_l or "maximum concurrent" in err_l:
+                raise
+            if "no_runtimes" not in err_l and "resource_exhausted" not in err_l:
+                raise
+    if last_alloc_exc is not None or rt_obj is None:
+        raise last_alloc_exc or RuntimeError(f"无法分配 {acc} 实例")
+    return rt_obj
 
 
 async def start_colab_runtime(
@@ -972,33 +1030,53 @@ async def start_colab_runtime(
             _set_stage(f"步骤 1/4 · 检测到已有 {acc} 实例，正在刷新连接通道...", 18, 1, "allocating")
             rt_obj = await _colab_request("GET", f"{COLAB_API_BASE}/{rname}")
         else:
-            # Try all eligible memory shapes (e.g. SHAPE_HIGHMEM first, then fallback to SHAPE_STANDARD on NO_RUNTIMES!)
-            candidate_keys = list(spec_entry.get("all_keys") or [spec_entry["key"]])
-            last_alloc_exc: Exception | None = None
-            rt_obj = None
-            for idx, rspec_key in enumerate(candidate_keys):
-                shape_cn = "高内存" if rspec_key.get("shape") == "SHAPE_HIGHMEM" else "标准内存"
-                if idx == 0:
-                    _set_stage(f"步骤 1/4 · 正在分配 {spec_entry['gpu_name']}（{shape_cn}，通常需 15–45 秒）...", 14, 1, "allocating")
-                else:
-                    _set_stage(f"步骤 1/4 · {acc} 高内存库存紧张，自动切换申请 {shape_cn} 规格...", 16, 1, "allocating")
-                try:
-                    op = await _colab_request(
-                        "POST",
-                        f"{COLAB_API_BASE}/runtimes",
-                        params={"requestId": str(uuid.uuid4())},
-                        json_body={"runtimeSpec": rspec_key},
-                        timeout=45.0,
+            try:
+                rt_obj = await _try_allocate_colab_runtime(acc, spec_entry, _set_stage)
+            except Exception as alloc_exc:
+                err_l = str(alloc_exc).lower()
+                if "too_many_active_runtimes" not in err_l and "maximum concurrent" not in err_l:
+                    raise
+
+                # Seamless GPU switching: Colab Pro often caps concurrent GPUs to 1.
+                # If another GPU runtime (e.g. L4) is active and has NO live uncancelled job, auto-stop it and retry!
+                live_rts = (await _colab_request("GET", f"{COLAB_API_BASE}/runtimes")).get("runtimes") or []
+                other_rts = [
+                    rt for rt in live_rts
+                    if str((rt.get("runtimeSpec") or {}).get("accelerator") or "").upper() != acc
+                ]
+                if not other_rts:
+                    raise
+
+                rmap = load_colab_api_state().get("runtime_worker_map") or {}
+                busy_others: list[str] = []
+                stoppable_others: list[tuple[str, str]] = []
+                for ort in other_rts:
+                    oname = ort.get("name") or ""
+                    oacc = str((ort.get("runtimeSpec") or {}).get("accelerator") or "GPU").upper()
+                    owid = (rmap.get(oname) or {}).get("worker_id")
+                    if _runtime_has_live_uncancelled_job(owid):
+                        busy_others.append(oacc)
+                    else:
+                        stoppable_others.append((oname, oacc))
+
+                if not stoppable_others:
+                    busy_lbl = "/".join(sorted(set(busy_others))) or "旧显卡"
+                    raise RuntimeError(
+                        f"TOO_MANY_ACTIVE_RUNTIMES: 当前已有 {busy_lbl} 正在执行任务，请先取消旧任务后再切换至 {acc}"
                     )
-                    rt_obj = await _wait_operation(op, timeout=210.0)
-                    last_alloc_exc = None
-                    break
-                except Exception as alloc_exc:
-                    last_alloc_exc = alloc_exc
-                    if "NO_RUNTIMES" not in str(alloc_exc) and "resource_exhausted" not in str(alloc_exc).lower():
-                        raise
-            if last_alloc_exc is not None or rt_obj is None:
-                raise last_alloc_exc or RuntimeError(f"无法分配 {acc} 实例")
+
+                closed_labels = "/".join(sorted({oacc for _, oacc in stoppable_others}))
+                _set_stage(
+                    f"步骤 1/4 · 账号同时仅支持 1 张卡，正在自动关闭闲置的 {closed_labels} 实例并切换至 {acc}...",
+                    12,
+                    1,
+                    "allocating",
+                )
+                for oname, _ in stoppable_others:
+                    await stop_colab_runtime(oname)
+                await asyncio.sleep(2.5)
+                rt_obj = await _try_allocate_colab_runtime(acc, spec_entry, _set_stage)
+
             rname = rt_obj.get("name") or ""
             if rname and not (rt_obj.get("connectionInfo") or {}).get("url"):
                 rt_obj = await _colab_request("GET", f"{COLAB_API_BASE}/{rname}")
@@ -1150,8 +1228,16 @@ async def stop_colab_runtime(runtime_name: str) -> dict[str, Any]:
     meta = rmap.pop(rname, None)
     save_colab_api_state({"runtime_worker_map": rmap})
     if meta and meta.get("worker_id"):
+        old_wid = meta["worker_id"]
         try:
-            remove_worker(meta["worker_id"])
+            remove_worker(old_wid)
+        except Exception:
+            pass
+        # Release any queued jobs that were pinned to this stopped worker so the newly booted GPU can claim them!
+        try:
+            for job in list_jobs(limit=40):
+                if job.get("status") == "queued" and job.get("target_worker_id") == old_wid:
+                    update_job(job["job_id"], target_worker_id=None)
         except Exception:
             pass
     await sync_colab_api_state()
